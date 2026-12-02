@@ -27,8 +27,8 @@ struct Cli {
     /// when `--insecure`, else system roots.
     #[arg(long, env = "SUMO_CACERT", global = true, value_name = "PATH")]
     cacert: Option<PathBuf>,
-    /// The SOVD tree to speak to the device: `legacy` (the `/vehicle/v1` tree)
-    /// or `v1` (the ISO 17978-3 `/v1` tree; the node is discovered first). Never
+    /// The SOVD tree to speak to the device: `legacy` (the original flat tree)
+    /// or `v1` (the ISO 17978-3 tree; the node is discovered first). Never
     /// a fallback from one to the other. Default: the build's default (`legacy`
     /// when built with it).
     #[arg(
