@@ -1228,44 +1228,6 @@ fn campaign_has_work(plan: &orchestrator::ApplyPlan, only: Option<&str>) -> bool
             .any(|c| only.is_none_or(|id| id == c))
 }
 
-#[cfg(test)]
-mod campaign_gate_tests {
-    use super::*;
-
-    #[test]
-    fn administrative_only_drift_reaches_campaign_without_byte_transfer() {
-        let mut observed = wire::Tree::default();
-        observed.entities.insert(
-            "vm1".into(),
-            wire::Entity {
-                admin_disabled: Some(false),
-                ..Default::default()
-            },
-        );
-        let mut desired = wire::Tree::default();
-        desired.entities.insert(
-            "vm1".into(),
-            wire::Entity {
-                disabled: true,
-                ..Default::default()
-            },
-        );
-        let plan = orchestrator::ApplyPlan {
-            assessment: wire::assess_tree(&observed, &desired),
-            ..Default::default()
-        };
-        assert!(campaign_has_work(&plan, None));
-        assert!(campaign_has_work(&plan, Some("vm1")));
-        assert!(!campaign_has_work(&plan, Some("vm2")));
-        desired.entities.get_mut("vm1").unwrap().disabled = false;
-        let converged = orchestrator::ApplyPlan {
-            assessment: wire::assess_tree(&observed, &desired),
-            ..Default::default()
-        };
-        assert!(!campaign_has_work(&converged, None));
-    }
-}
-
 /// Report the campaign plan: the ordered transactions to reach the target state,
 /// grouped by update-mode (singleshot components each alone, then the banked group).
 fn print_campaign(
@@ -1325,4 +1287,42 @@ async fn ping(tower: &TowerClient, url: &str) -> anyhow::Result<()> {
         if healthy { "healthy" } else { "unhealthy" }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod campaign_gate_tests {
+    use super::*;
+
+    #[test]
+    fn administrative_only_drift_reaches_campaign_without_byte_transfer() {
+        let mut observed = wire::Tree::default();
+        observed.entities.insert(
+            "vm1".into(),
+            wire::Entity {
+                admin_disabled: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut desired = wire::Tree::default();
+        desired.entities.insert(
+            "vm1".into(),
+            wire::Entity {
+                disabled: true,
+                ..Default::default()
+            },
+        );
+        let plan = orchestrator::ApplyPlan {
+            assessment: wire::assess_tree(&observed, &desired),
+            ..Default::default()
+        };
+        assert!(campaign_has_work(&plan, None));
+        assert!(campaign_has_work(&plan, Some("vm1")));
+        assert!(!campaign_has_work(&plan, Some("vm2")));
+        desired.entities.get_mut("vm1").unwrap().disabled = false;
+        let converged = orchestrator::ApplyPlan {
+            assessment: wire::assess_tree(&observed, &desired),
+            ..Default::default()
+        };
+        assert!(!campaign_has_work(&converged, None));
+    }
 }
