@@ -1,6 +1,8 @@
 //! A device that moves base across a node restart (http while unprovisioned,
 //! https once the restart applied provisioning), played by two in-process fakes
 //! on 127.0.0.1: A goes away on the restart, B answers with the rotated node boot.
+//! The fakes serve the legacy tree.
+#![cfg(feature = "dialect-legacy")]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use orchestrator::{
-    flash_keystore, flash_keystore_activated, flash_keystore_with_resolver, BaseResolver,
+    flash_keystore, flash_keystore_activated, flash_keystore_with_resolver, BaseResolver, Dialect,
     ProbingBaseResolver, RigToken,
 };
 use serde_json::{json, Value};
@@ -259,6 +261,7 @@ async fn keystore_requiring_ecu_reset_restarts_the_node_and_follows_the_device()
         b"opaque keystore suit".to_vec(),
         dummy_trust_anchor(),
         RigToken::fixed(String::new()),
+        Dialect::Legacy,
         false,
         None,
         Arc::new(MovesOnRestart::new(&dev, &a, &b)),
@@ -291,6 +294,7 @@ async fn keystore_without_a_declared_reset_kind_is_not_restarted() {
         b"opaque keystore suit".to_vec(),
         dummy_trust_anchor(),
         RigToken::fixed(String::new()),
+        Dialect::Legacy,
         false,
         None,
     )
@@ -330,6 +334,7 @@ async fn keystore_activation_with_the_install_token_is_refused() {
         b"opaque keystore suit".to_vec(),
         dummy_trust_anchor(),
         RigToken::fixed(String::new()),
+        Dialect::Legacy,
         false,
         None,
         Arc::new(MovesOnRestart::new(&dev, &a, &b)),
@@ -355,6 +360,7 @@ async fn keystore_activation_uses_the_activation_token() {
         dummy_trust_anchor(),
         RigToken::fixed(String::new()),
         RigToken::fixed("activation-jwt"),
+        Dialect::Legacy,
         false,
         None,
         Arc::new(MovesOnRestart::new(&dev, &a, &b)),
@@ -404,8 +410,16 @@ async fn keystore_activation_on_plain_http_mints_and_sends_no_token() {
     let a = serve(dev.clone()).await;
     let b = serve(dev.other_base()).await;
     let resolver = Arc::new(MovesOnRestart::new(&dev, &a, &b));
-    let activation = RigToken::minting(minter.base_url(), "op", a.base_url(), None, false, None)
-        .with_base_resolver(resolver.clone());
+    let activation = RigToken::minting(
+        minter.base_url(),
+        "op",
+        a.base_url(),
+        None,
+        Dialect::Legacy,
+        false,
+        None,
+    )
+    .with_base_resolver(resolver.clone());
 
     let result = flash_keystore_activated(
         &a.base_url(),
@@ -413,6 +427,7 @@ async fn keystore_activation_on_plain_http_mints_and_sends_no_token() {
         dummy_trust_anchor(),
         RigToken::fixed(String::new()),
         activation,
+        Dialect::Legacy,
         false,
         None,
         resolver,
@@ -446,8 +461,16 @@ async fn keystore_activation_on_plain_http_falls_back_to_the_token_when_refused(
     let a = serve(dev.clone()).await;
     let b = serve(dev.other_base()).await;
     let resolver = Arc::new(MovesOnRestart::new(&dev, &a, &b));
-    let activation = RigToken::minting(minter.base_url(), "op", a.base_url(), None, false, None)
-        .with_base_resolver(resolver.clone());
+    let activation = RigToken::minting(
+        minter.base_url(),
+        "op",
+        a.base_url(),
+        None,
+        Dialect::Legacy,
+        false,
+        None,
+    )
+    .with_base_resolver(resolver.clone());
 
     let result = flash_keystore_activated(
         &a.base_url(),
@@ -455,6 +478,7 @@ async fn keystore_activation_on_plain_http_falls_back_to_the_token_when_refused(
         dummy_trust_anchor(),
         RigToken::fixed(String::new()),
         activation,
+        Dialect::Legacy,
         false,
         None,
         resolver,
@@ -497,9 +521,15 @@ async fn keystore_local_restart_on_plain_http_falls_back_to_the_token_when_refus
         dummy_trust_anchor(),
         RigToken::fixed(String::new()),
         RigToken::fixed("activation-jwt"),
+        Dialect::Legacy,
         false,
         None,
-        Arc::new(ProbingBaseResolver::new(&a.base_url(), false, None)),
+        Arc::new(ProbingBaseResolver::new(
+            &a.base_url(),
+            Dialect::Legacy,
+            false,
+            None,
+        )),
     )
     .await
     .expect("tokenless hsm restart refused with 403, restarted with the token");
@@ -537,8 +567,16 @@ async fn minting_token_follows_the_device_to_a_new_base() {
     let b = serve(dev.other_base()).await;
     let resolver = Arc::new(MovesOnRestart::new(&dev, &a, &b));
     let calls = resolver.calls.clone();
-    let token = RigToken::minting(minter.base_url(), "op", a.base_url(), None, false, None)
-        .with_base_resolver(resolver);
+    let token = RigToken::minting(
+        minter.base_url(),
+        "op",
+        a.base_url(),
+        None,
+        Dialect::Legacy,
+        false,
+        None,
+    )
+    .with_base_resolver(resolver);
 
     assert_eq!(token.token("hsm").await.expect("minted on A"), "tok-boot-1");
     assert_eq!(
@@ -568,11 +606,11 @@ async fn minting_token_follows_the_device_to_a_new_base() {
 #[tokio::test]
 async fn probing_resolver_answers_with_the_live_base_or_nowhere() {
     let a = serve(Device::new(None)).await;
-    let live = ProbingBaseResolver::new(&a.base_url(), false, None);
+    let live = ProbingBaseResolver::new(&a.base_url(), Dialect::Legacy, false, None);
     assert_eq!(live.resolve().await, Some(a.base_url()));
 
     // Nothing listens on port 1 on either scheme.
-    let dead = ProbingBaseResolver::new("http://127.0.0.1:1", false, None);
+    let dead = ProbingBaseResolver::new("http://127.0.0.1:1", Dialect::Legacy, false, None);
     assert_eq!(dead.resolve().await, None);
 }
 
@@ -580,6 +618,6 @@ async fn probing_resolver_answers_with_the_live_base_or_nowhere() {
 async fn probing_resolver_swaps_the_scheme() {
     let a = serve(Device::new(None)).await;
     let https = a.base_url().replacen("http://", "https://", 1);
-    let swapped = ProbingBaseResolver::new(&https, false, None);
+    let swapped = ProbingBaseResolver::new(&https, Dialect::Legacy, false, None);
     assert_eq!(swapped.resolve().await, Some(a.base_url()));
 }

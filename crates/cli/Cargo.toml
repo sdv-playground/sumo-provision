@@ -32,6 +32,12 @@ p256 = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 
+[features]
+# The SOVD trees the binary can speak (`--dialect`), forwarded down to sovd-client.
+default = ["dialect-legacy", "dialect-v1"]
+dialect-legacy = ["orchestrator/dialect-legacy"]
+dialect-v1 = ["orchestrator/dialect-v1"]
+
 [dev-dependencies]
 # The bootstrap.yaml fragments we emit must parse as the daemon would read them.
 serde_yaml = "0.9"

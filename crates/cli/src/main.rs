@@ -27,6 +27,18 @@ struct Cli {
     /// when `--insecure`, else system roots.
     #[arg(long, env = "SUMO_CACERT", global = true, value_name = "PATH")]
     cacert: Option<PathBuf>,
+    /// The SOVD tree to speak to the device: `legacy` (the original flat tree)
+    /// or `v1` (the ISO 17978-3 tree; the node is discovered first). Never
+    /// a fallback from one to the other. Default: the build's default (`legacy`
+    /// when built with it).
+    #[arg(
+        long,
+        env = "SUMO_SOVD_DIALECT",
+        global = true,
+        value_name = "DIALECT",
+        default_value_t = orchestrator::Dialect::default()
+    )]
+    dialect: orchestrator::Dialect,
     #[command(subcommand)]
     command: Command,
 }
@@ -451,7 +463,9 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Hub(args) => run_hub(args).await,
         Command::Ca(args) => run_ca(args).await,
-        Command::Rig(args) => run_rig(args, cli.insecure, ca_cert_pem.as_deref()).await,
+        Command::Rig(args) => {
+            run_rig(args, cli.dialect, cli.insecure, ca_cert_pem.as_deref()).await
+        }
     }
 }
 
@@ -714,10 +728,16 @@ fn print_device(d: &wire::Device) {
     println!("pubkey  {}", d.pubkey.as_deref().unwrap_or("(none)"));
 }
 
-async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> anyhow::Result<()> {
+async fn run_rig(
+    args: RigArgs,
+    dialect: orchestrator::Dialect,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> anyhow::Result<()> {
     match args.cmd {
         RigCmd::State { json } => {
-            let observed = orchestrator::read_rig_state(&args.url, insecure, ca_cert_pem).await?;
+            let observed =
+                orchestrator::read_rig_state(&args.url, dialect, insecure, ca_cert_pem).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&observed)?);
             } else {
@@ -732,7 +752,8 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
             hub_url,
             plan,
         } => {
-            let observed = orchestrator::read_rig_state(&args.url, insecure, ca_cert_pem).await?;
+            let observed =
+                orchestrator::read_rig_state(&args.url, dialect, insecure, ca_cert_pem).await?;
             let desired = match (release, channel) {
                 (Some(path), _) => serde_json::from_reader(std::fs::File::open(&path)?)?,
                 (None, Some(name)) => SoftwareClient::new(&hub_url)
@@ -753,6 +774,7 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
                 &hub_url,
                 &sel.target(),
                 None,
+                dialect,
                 insecure,
                 ca_cert_pem,
             )
@@ -778,7 +800,7 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
             let only_vec: Option<Vec<&str>> = only.as_deref().map(|o| vec![o]);
             let only_slice = only_vec.as_deref();
             if execute {
-                let token = rig_token(&auth, &args.url, insecure, ca_cert_pem)?;
+                let token = rig_token(&auth, &args.url, dialect, insecure, ca_cert_pem)?;
                 let result = orchestrator::flash_execute(
                     &args.url,
                     &hub_url,
@@ -788,6 +810,7 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
                     only_slice,
                     false, // `rig flash`: respect each component's declared reset_kind
                     token,
+                    dialect,
                     insecure,
                     ca_cert_pem,
                 )
@@ -805,6 +828,7 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
                     &target,
                     &auth.device_id,
                     only_slice,
+                    dialect,
                     insecure,
                     ca_cert_pem,
                 )
@@ -826,9 +850,16 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
             only,
         } => {
             let target = sel.target();
-            let plan =
-                orchestrator::apply_plan(&args.url, &hub_url, &target, None, insecure, ca_cert_pem)
-                    .await?;
+            let plan = orchestrator::apply_plan(
+                &args.url,
+                &hub_url,
+                &target,
+                None,
+                dialect,
+                insecure,
+                ca_cert_pem,
+            )
+            .await?;
             if plan.assessment.outcome == wire::AssessmentOutcome::Deferred
                 && only
                     .as_deref()
@@ -878,7 +909,7 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
             // a trial awaiting its verdict — instead of compounding it (the bug).
             // Names the components so the operator can resolve it first.
             let node_state =
-                orchestrator::node_update_state(&args.url, insecure, ca_cert_pem).await?;
+                orchestrator::node_update_state(&args.url, dialect, insecure, ca_cert_pem).await?;
             if node_state.is_unresolved() {
                 anyhow::bail!(
                     "rig has an unresolved update transaction (phase {}, components {:?}) — \
@@ -905,7 +936,8 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
                 &target,
                 &auth.device_id,
                 no_commit,
-                rig_token(&auth, &args.url, insecure, ca_cert_pem)?,
+                rig_token(&auth, &args.url, dialect, insecure, ca_cert_pem)?,
+                dialect,
                 insecure,
                 ca_cert_pem,
                 only_vec.as_deref(),
@@ -928,12 +960,13 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
             update,
             auth,
         } => {
-            let token = rig_token(&auth, &args.url, insecure, ca_cert_pem)?;
+            let token = rig_token(&auth, &args.url, dialect, insecure, ca_cert_pem)?;
             let status = orchestrator::flash_commit(
                 &args.url,
                 &component,
                 &update,
                 token,
+                dialect,
                 insecure,
                 ca_cert_pem,
             )
@@ -945,12 +978,13 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
             update,
             auth,
         } => {
-            let token = rig_token(&auth, &args.url, insecure, ca_cert_pem)?;
+            let token = rig_token(&auth, &args.url, dialect, insecure, ca_cert_pem)?;
             let status = orchestrator::flash_rollback(
                 &args.url,
                 &component,
                 &update,
                 token,
+                dialect,
                 insecure,
                 ca_cert_pem,
             )
@@ -958,13 +992,15 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
             println!("{component} rolled back → {status}");
         }
         RigCmd::CommitTrials { auth } => {
-            let token = rig_token(&auth, &args.url, insecure, ca_cert_pem)?;
-            orchestrator::flash_commit_trials(&args.url, token, insecure, ca_cert_pem).await?;
+            let token = rig_token(&auth, &args.url, dialect, insecure, ca_cert_pem)?;
+            orchestrator::flash_commit_trials(&args.url, token, dialect, insecure, ca_cert_pem)
+                .await?;
             println!("node trials committed (the update session is the commit unit)");
         }
         RigCmd::RollbackTrials { auth } => {
-            let token = rig_token(&auth, &args.url, insecure, ca_cert_pem)?;
-            orchestrator::flash_rollback_trials(&args.url, token, insecure, ca_cert_pem).await?;
+            let token = rig_token(&auth, &args.url, dialect, insecure, ca_cert_pem)?;
+            orchestrator::flash_rollback_trials(&args.url, token, dialect, insecure, ca_cert_pem)
+                .await?;
             println!("node trials rolled back");
         }
         RigCmd::Reset {
@@ -972,12 +1008,13 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
             update,
             auth,
         } => {
-            let token = rig_token(&auth, &args.url, insecure, ca_cert_pem)?;
+            let token = rig_token(&auth, &args.url, dialect, insecure, ca_cert_pem)?;
             let status = orchestrator::flash_reset(
                 &args.url,
                 &component,
                 &update,
                 token,
+                dialect,
                 insecure,
                 ca_cert_pem,
             )
@@ -989,7 +1026,7 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
             hub_url,
             auth,
         } => {
-            let token = rig_token(&auth, &args.url, insecure, ca_cert_pem)?;
+            let token = rig_token(&auth, &args.url, dialect, insecure, ca_cert_pem)?;
             let suit_bytes = std::fs::read(&suit)?;
             let trust_anchor = SoftwareClient::new(&hub_url).signer_pubkey().await?;
             let result = orchestrator::flash_keystore(
@@ -997,6 +1034,7 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
                 suit_bytes,
                 trust_anchor,
                 token,
+                dialect,
                 insecure,
                 ca_cert_pem,
             )
@@ -1019,6 +1057,7 @@ async fn run_rig(args: RigArgs, insecure: bool, ca_cert_pem: Option<&[u8]>) -> a
 fn rig_token(
     auth: &AuthArgs,
     rig_url: &str,
+    dialect: orchestrator::Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> anyhow::Result<orchestrator::RigToken> {
@@ -1035,6 +1074,7 @@ fn rig_token(
             operator_token,
             rig_url,
             None,
+            dialect,
             insecure,
             ca_cert_pem.map(|c| c.to_vec()),
         ));
@@ -1228,44 +1268,6 @@ fn campaign_has_work(plan: &orchestrator::ApplyPlan, only: Option<&str>) -> bool
             .any(|c| only.is_none_or(|id| id == c))
 }
 
-#[cfg(test)]
-mod campaign_gate_tests {
-    use super::*;
-
-    #[test]
-    fn administrative_only_drift_reaches_campaign_without_byte_transfer() {
-        let mut observed = wire::Tree::default();
-        observed.entities.insert(
-            "vm1".into(),
-            wire::Entity {
-                admin_disabled: Some(false),
-                ..Default::default()
-            },
-        );
-        let mut desired = wire::Tree::default();
-        desired.entities.insert(
-            "vm1".into(),
-            wire::Entity {
-                disabled: true,
-                ..Default::default()
-            },
-        );
-        let plan = orchestrator::ApplyPlan {
-            assessment: wire::assess_tree(&observed, &desired),
-            ..Default::default()
-        };
-        assert!(campaign_has_work(&plan, None));
-        assert!(campaign_has_work(&plan, Some("vm1")));
-        assert!(!campaign_has_work(&plan, Some("vm2")));
-        desired.entities.get_mut("vm1").unwrap().disabled = false;
-        let converged = orchestrator::ApplyPlan {
-            assessment: wire::assess_tree(&observed, &desired),
-            ..Default::default()
-        };
-        assert!(!campaign_has_work(&converged, None));
-    }
-}
-
 /// Report the campaign plan: the ordered transactions to reach the target state,
 /// grouped by update-mode (singleshot components each alone, then the banked group).
 fn print_campaign(
@@ -1325,4 +1327,42 @@ async fn ping(tower: &TowerClient, url: &str) -> anyhow::Result<()> {
         if healthy { "healthy" } else { "unhealthy" }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod campaign_gate_tests {
+    use super::*;
+
+    #[test]
+    fn administrative_only_drift_reaches_campaign_without_byte_transfer() {
+        let mut observed = wire::Tree::default();
+        observed.entities.insert(
+            "vm1".into(),
+            wire::Entity {
+                admin_disabled: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut desired = wire::Tree::default();
+        desired.entities.insert(
+            "vm1".into(),
+            wire::Entity {
+                disabled: true,
+                ..Default::default()
+            },
+        );
+        let plan = orchestrator::ApplyPlan {
+            assessment: wire::assess_tree(&observed, &desired),
+            ..Default::default()
+        };
+        assert!(campaign_has_work(&plan, None));
+        assert!(campaign_has_work(&plan, Some("vm1")));
+        assert!(!campaign_has_work(&plan, Some("vm2")));
+        desired.entities.get_mut("vm1").unwrap().disabled = false;
+        let converged = orchestrator::ApplyPlan {
+            assessment: wire::assess_tree(&observed, &desired),
+            ..Default::default()
+        };
+        assert!(!campaign_has_work(&converged, None));
+    }
 }

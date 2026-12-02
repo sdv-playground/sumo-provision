@@ -18,7 +18,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use client::{ClientError, IdentityClient, MinterClient, SoftwareClient};
 use serde::{Deserialize, Serialize};
-use sovd_client::{SovdClient, SovdClientError};
+pub use sovd_client::Dialect;
+use sovd_client::{Paths, SovdClient, SovdClientError};
 use sumo_codec::decode::decode_envelope;
 use sumo_onboard::Manifest;
 pub use sumo_sovd_flash_engine::BaseResolver;
@@ -69,6 +70,8 @@ pub enum Error {
     },
     #[error("reading node update-state from the rig: {0}")]
     NodeState(String),
+    #[error("SOVD node discovery on the rig: {0}")]
+    Discovery(SovdClientError),
     #[error("decoding the signed L1 campaign from Tower 2: {0}")]
     DecodeL1(String),
     #[error("the L1 image for component '{component}' is malformed: {reason}")]
@@ -128,44 +131,88 @@ fn device_http_client(
     builder.build()
 }
 
-/// Read the device's node update-transaction state over SOVD
-/// (`GET /vehicle/v1/data/x-update-state`). Transitional: a device from before
-/// the x-update aliases answers 404 there and is asked at the legacy
-/// `x-ota-update-state` instead (remove with the x-ota retirement). A device
-/// with neither route (an older image still) returns 404 → reported as `Idle`,
-/// so a fresh rig just proceeds.
+/// Read the device's node update-transaction state over SOVD: the node-level
+/// `GET {node}/data/x-update-state` of `dialect`'s tree ([`Paths::node_level`]).
+/// On `/v1` the node is discovered first, and the answer is an ISO 17978-3
+/// `ReadValue` whose `data` is the state; any non-2xx (404 included) is an error.
+/// Transitional, legacy tree only: a device from before the x-update aliases
+/// answers 404 there and is asked at the legacy `x-ota-update-state` instead
+/// (remove with the x-ota retirement); a device with neither route (an older
+/// image still) returns 404 → reported as `Idle`, so a fresh rig just proceeds.
 pub async fn node_update_state(
     rig_url: &str,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<NodeUpdateState, Error> {
     let client =
         device_http_client(insecure, ca_cert_pem).map_err(|e| Error::NodeState(e.to_string()))?;
+    let paths = match dialect {
+        #[cfg(feature = "dialect-legacy")]
+        Dialect::Legacy => Paths::legacy(),
+        #[cfg(feature = "dialect-v1")]
+        Dialect::V1 => Paths::v1(
+            discover_node(rig_url, insecure, ca_cert_pem)
+                .await
+                .map_err(Error::Discovery)?,
+        ),
+    };
     let base = rig_url.trim_end_matches('/');
-    let mut resp = client
-        .get(format!("{base}/vehicle/v1/data/x-update-state"))
+    let url = |resource: &str| format!("{base}{}", paths.node_level(&format!("/data/{resource}")));
+    let resp = client
+        .get(url("x-update-state"))
         .send()
         .await
         .map_err(|e| Error::NodeState(e.to_string()))?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        resp = client
-            .get(format!("{base}/vehicle/v1/data/x-ota-update-state"))
+    #[cfg(feature = "dialect-legacy")]
+    let resp = if !paths.is_v1() && resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = client
+            .get(url("x-ota-update-state"))
             .send()
             .await
             .map_err(|e| Error::NodeState(e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(NodeUpdateState {
+                phase: "Idle".to_string(),
+                components: Vec::new(),
+                node_boot_id: None,
+            });
+        }
+        resp
+    } else {
+        resp
+    };
+    let resp = resp
+        .error_for_status()
+        .map_err(|e| Error::NodeState(e.to_string()))?;
+    if paths.is_v1() {
+        resp.json::<ReadValue<NodeUpdateState>>()
+            .await
+            .map(|v| v.data)
+    } else {
+        resp.json::<NodeUpdateState>().await
     }
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(NodeUpdateState {
-            phase: "Idle".to_string(),
-            components: Vec::new(),
-            node_boot_id: None,
-        });
-    }
-    resp.error_for_status()
-        .map_err(|e| Error::NodeState(e.to_string()))?
-        .json::<NodeUpdateState>()
+    .map_err(|e| Error::NodeState(e.to_string()))
+}
+
+/// An ISO 17978-3 `ReadValue` (Table 85) — a `/v1` data read: the value is `data`.
+#[derive(Deserialize)]
+struct ReadValue<T> {
+    data: T,
+}
+
+/// Discover the node a `/v1` device at `rig_url` presents (`None`: it serves
+/// `/v1` flat) — see `SovdClient::discover_node`. Tokenless, like the other
+/// orchestrator-side device reads. Never a fallback: a failure is the error.
+#[cfg(feature = "dialect-v1")]
+async fn discover_node(
+    rig_url: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<Option<String>, SovdClientError> {
+    SovdClient::new_verifying(rig_url, insecure, ca_cert_pem)?
+        .discover_node()
         .await
-        .map_err(|e| Error::NodeState(e.to_string()))
 }
 
 /// Connect a [`SovdClient`] to the rig, scheme-probing: try `sovd_url` as given,
@@ -176,6 +223,10 @@ pub async fn node_update_state(
 /// must not assume — mirrors the autoloader's `live_base` probe, but here so every
 /// `read_rig_state` caller (drift view, provision CLI) tolerates both states.
 ///
+/// The client speaks `dialect`: on `/v1` it first discovers the node (once per
+/// candidate; a transport error there is the wrong scheme like below, any other
+/// failure is [`Error::Discovery`]); on the legacy tree no request is added.
+///
 /// The probe uses `list_components()` — which `read_rig_state` needs anyway, so
 /// the components fetched here are RETURNED to avoid a second round trip. A
 /// transport error (`HttpError`) means "wrong scheme for the device's current
@@ -183,12 +234,23 @@ pub async fn node_update_state(
 /// error) means the scheme is live, so that result is returned as-is.
 async fn connect_sovd(
     sovd_url: &str,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<(SovdClient, Vec<sovd_client::Component>), Error> {
     let mut last_err: Option<SovdClientError> = None;
     for url in &scheme_candidates(sovd_url) {
-        let client = SovdClient::new_verifying(url, insecure, ca_cert_pem)?;
+        let client = match SovdClient::new_verifying(url, insecure, ca_cert_pem)?
+            .with_dialect(dialect)
+            .await
+        {
+            Ok(client) => client,
+            Err(e @ SovdClientError::HttpError(_)) => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(Error::Discovery(e)),
+        };
         match client.list_components().await {
             // Reached the device on this scheme — hand back the components too.
             Ok(components) => return Ok((client, components)),
@@ -220,20 +282,36 @@ fn scheme_candidates(sovd_url: &str) -> Vec<String> {
 /// The default [`BaseResolver`]: where a device configured at one URL answers
 /// SOVD right now — the configured URL, then the same host with the scheme
 /// swapped ([`scheme_candidates`], the candidates [`connect_sovd`] tries). The
-/// first candidate that gives ANY HTTP response on `GET /vehicle/v1/components`
-/// wins (a 4xx/5xx still proves the scheme is live); none answering → `None`.
-/// Honours `insecure` / `ca_cert_pem` like every other device read, so an https
-/// candidate the TLS config rejects does not count as answering.
+/// first candidate that gives ANY HTTP response on `GET {base}/components` of
+/// `dialect`'s tree (`/vehicle/v1` or `/v1`; served on both `/v1` shapes, so no
+/// node discovery comes first) wins (a 4xx/5xx still proves the scheme is live);
+/// none answering → `None`. Honours `insecure` / `ca_cert_pem` like every other
+/// device read, so an https candidate the TLS config rejects does not count as
+/// answering.
 pub struct ProbingBaseResolver {
     candidates: Vec<String>,
+    /// The probed path: the tree's top-level component listing.
+    listing: String,
     insecure: bool,
     ca_cert_pem: Option<Vec<u8>>,
 }
 
 impl ProbingBaseResolver {
-    pub fn new(sovd_url: &str, insecure: bool, ca_cert_pem: Option<&[u8]>) -> Self {
+    pub fn new(
+        sovd_url: &str,
+        dialect: Dialect,
+        insecure: bool,
+        ca_cert_pem: Option<&[u8]>,
+    ) -> Self {
+        let tree = match dialect {
+            #[cfg(feature = "dialect-legacy")]
+            Dialect::Legacy => Paths::legacy(),
+            #[cfg(feature = "dialect-v1")]
+            Dialect::V1 => Paths::v1(None),
+        };
         Self {
             candidates: scheme_candidates(sovd_url),
+            listing: tree.components(),
             insecure,
             ca_cert_pem: ca_cert_pem.map(|c| c.to_vec()),
         }
@@ -248,7 +326,7 @@ impl BaseResolver for ProbingBaseResolver {
             // Bounded: a rebooting host can black-hole the connect, and the
             // engine's witness wait calls this between polls.
             let probe = client
-                .get(format!("{url}/vehicle/v1/components"))
+                .get(format!("{url}{}", self.listing))
                 .timeout(std::time::Duration::from_secs(5))
                 .send()
                 .await;
@@ -263,13 +341,15 @@ impl BaseResolver for ProbingBaseResolver {
 /// Read a rig's observed state over SOVD as a [`wire::Tree`]: each component is
 /// an entity, and the files in its signed installed manifest are its parts
 /// (`kind = "file"`, `id = path`, `content = sha256`). Components with no signed
-/// manifest come back as entities with no parts.
+/// manifest come back as entities with no parts. Spoken in `dialect` (on `/v1`
+/// the node is discovered once, see [`connect_sovd`]).
 pub async fn read_rig_state(
     sovd_url: &str,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<Tree, Error> {
-    let (client, components) = connect_sovd(sovd_url, insecure, ca_cert_pem).await?;
+    let (client, components) = connect_sovd(sovd_url, dialect, insecure, ca_cert_pem).await?;
     let mut tree = Tree::default();
     for c in components {
         let mut entity = Entity {
@@ -559,10 +639,11 @@ pub async fn apply_plan(
     hub_url: &str,
     target: &ChannelTarget,
     only: Option<&[&str]>,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<ApplyPlan, Error> {
-    let observed = read_rig_state(rig_url, insecure, ca_cert_pem).await?;
+    let observed = read_rig_state(rig_url, dialect, insecure, ca_cert_pem).await?;
     let hub = SoftwareClient::new(hub_url);
     let desired = match target.vehicle_release_id {
         Some(id) => {
@@ -672,10 +753,20 @@ pub async fn flash_bundle(
     target: &ChannelTarget,
     device_id: &str,
     only: Option<&[&str]>,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<FlashBundle, Error> {
-    let plan = apply_plan(rig_url, hub_url, target, only, insecure, ca_cert_pem).await?;
+    let plan = apply_plan(
+        rig_url,
+        hub_url,
+        target,
+        only,
+        dialect,
+        insecure,
+        ca_cert_pem,
+    )
+    .await?;
     let pubkey = device_pubkey(ca_url, device_id).await?;
 
     let hub = SoftwareClient::new(hub_url);
@@ -738,6 +829,12 @@ pub enum RigToken {
         rig_url: std::sync::RwLock<String>,
         /// Asked where the device answers once `rig_url` fails at the connect level.
         resolver: Arc<dyn BaseResolver>,
+        /// The SOVD tree the `boot_id`/`aud` reads speak.
+        dialect: Dialect,
+        /// `dialect`'s path map for those reads, resolved on the first read
+        /// (legacy: without a request; `/v1`: a tokenless node discovery) and kept
+        /// across a base change — the device, and so its node, stays the same.
+        paths: tokio::sync::OnceCell<Paths>,
         ttl_secs: Option<u64>,
         /// Skip TLS cert verification when reading the device's `boot_id`/`aud`
         /// to mint against (the `curl -k` equivalent; mirrors the CLI `--insecure`).
@@ -764,14 +861,16 @@ impl RigToken {
     /// `x-ecu-id` (the ecu_id) at mint time, never supplied as a name. `insecure`
     /// (the CLI `--insecure`) skips cert verification on those device reads only;
     /// `ca_cert_pem` (the CLI `--cacert`) instead pins a CA root to verify them.
-    /// The minter itself is reached over plain HTTP regardless. Follows the device
-    /// across a base change via a [`ProbingBaseResolver`] over `rig_url`; swap it
-    /// with [`with_base_resolver`](Self::with_base_resolver).
+    /// The reads speak `dialect` (the CLI `--dialect`). The minter itself is
+    /// reached over plain HTTP regardless. Follows the device across a base change
+    /// via a [`ProbingBaseResolver`] over `rig_url`; swap it with
+    /// [`with_base_resolver`](Self::with_base_resolver).
     pub fn minting(
         minter_url: impl Into<String>,
         operator_token: impl Into<String>,
         rig_url: impl Into<String>,
         ttl_secs: Option<u64>,
+        dialect: Dialect,
         insecure: bool,
         ca_cert_pem: Option<Vec<u8>>,
     ) -> Self {
@@ -780,10 +879,13 @@ impl RigToken {
             minter: MinterClient::new(minter_url, operator_token),
             resolver: Arc::new(ProbingBaseResolver::new(
                 &rig_url,
+                dialect,
                 insecure,
                 ca_cert_pem.as_deref(),
             )),
             rig_url: std::sync::RwLock::new(rig_url),
+            dialect,
+            paths: tokio::sync::OnceCell::new(),
             ttl_secs,
             insecure,
             ca_cert_pem,
@@ -856,15 +958,17 @@ async fn fetch_rig_id(
     Ok(id)
 }
 
-/// The rig's ecu_id (its HSM device-key thumbprint) — the token `aud`.
+/// The rig's ecu_id (its HSM device-key thumbprint) — the token `aud`: the `hsm`
+/// member's `x-ecu-id`.
 async fn fetch_rig_ecu_id(
     rig_url: &str,
+    paths: &Paths,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<String, RigIdError> {
     fetch_rig_id(
         rig_url,
-        "/vehicle/v1/components/hsm/x-ecu-id",
+        &paths.member_res("hsm", "/x-ecu-id"),
         "ecu id",
         insecure,
         ca_cert_pem,
@@ -873,20 +977,58 @@ async fn fetch_rig_ecu_id(
 }
 
 /// The rig's live boot nonce — the §7.1 freshness `boot_id` a destructive token
-/// binds to (read fresh, right before minting).
+/// binds to (read fresh, right before minting): the node-level `/status/x-boot-id`.
 async fn fetch_rig_boot_id(
     rig_url: &str,
+    paths: &Paths,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<String, RigIdError> {
     fetch_rig_id(
         rig_url,
-        "/vehicle/v1/status/x-boot-id",
+        &paths.node_level("/status/x-boot-id"),
         "boot id",
         insecure,
         ca_cert_pem,
     )
     .await
+}
+
+/// [`fetch_rig_boot_id`] on the minting token's path map, resolving it on the
+/// first read: legacy without a request, `/v1` by a tokenless node discovery
+/// at `rig_url` (a connect-level failure there is `Unreachable`, like the read).
+/// Returns the map for the `aud` read that follows.
+async fn read_rig_boot_id(
+    paths: &tokio::sync::OnceCell<Paths>,
+    dialect: Dialect,
+    rig_url: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<(Paths, String), RigIdError> {
+    let paths = paths
+        .get_or_try_init(|| async {
+            match dialect {
+                #[cfg(feature = "dialect-legacy")]
+                Dialect::Legacy => Ok(Paths::legacy()),
+                #[cfg(feature = "dialect-v1")]
+                Dialect::V1 => match discover_node(rig_url, insecure, ca_cert_pem).await {
+                    Ok(node) => Ok(Paths::v1(node)),
+                    Err(e) => {
+                        let unreachable = matches!(e, SovdClientError::HttpError(_));
+                        let e = EngineError::Internal(format!("node discovery at {rig_url}: {e}"));
+                        Err(if unreachable {
+                            RigIdError::Unreachable(e)
+                        } else {
+                            RigIdError::Failed(e)
+                        })
+                    }
+                },
+            }
+        })
+        .await?
+        .clone();
+    let boot_id = fetch_rig_boot_id(rig_url, &paths, insecure, ca_cert_pem).await?;
+    Ok((paths, boot_id))
 }
 
 #[async_trait]
@@ -898,6 +1040,8 @@ impl TokenSource for RigToken {
                 minter,
                 rig_url,
                 resolver,
+                dialect,
+                paths,
                 ttl_secs,
                 insecure,
                 ca_cert_pem,
@@ -914,21 +1058,29 @@ impl TokenSource for RigToken {
                 // https after a restart) is re-resolved once and the read retried
                 // there; the new base is remembered for every later call.
                 let base = rig_url.read().unwrap().clone();
-                let (base, boot_id) = match fetch_rig_boot_id(
+                let (base, (paths, boot_id)) = match read_rig_boot_id(
+                    paths,
+                    *dialect,
                     &base,
                     *insecure,
                     ca_cert_pem.as_deref(),
                 )
                 .await
                 {
-                    Ok(id) => (base, id),
+                    Ok(read) => (base, read),
                     Err(RigIdError::Unreachable(e)) => match resolver.resolve().await {
                         Some(new) if new != base => {
                             tracing::info!(old = %base, new = %new, "rig base changed — following it");
                             *rig_url.write().unwrap() = new.clone();
-                            let id =
-                                fetch_rig_boot_id(&new, *insecure, ca_cert_pem.as_deref()).await?;
-                            (new, id)
+                            let read = read_rig_boot_id(
+                                paths,
+                                *dialect,
+                                &new,
+                                *insecure,
+                                ca_cert_pem.as_deref(),
+                            )
+                            .await?;
+                            (new, read)
                         }
                         _ => return Err(e),
                     },
@@ -943,7 +1095,8 @@ impl TokenSource for RigToken {
                 // The token's `aud` is the rig's ecu_id (its HSM device-key
                 // thumbprint), resolved from the device (NOT the roster name), and
                 // its `boot_id` is the live boot just read above.
-                let ecu_id = fetch_rig_ecu_id(&base, *insecure, ca_cert_pem.as_deref()).await?;
+                let ecu_id =
+                    fetch_rig_ecu_id(&base, &paths, *insecure, ca_cert_pem.as_deref()).await?;
                 let minted = minter
                     .mint(&ecu_id, &["*".to_string()], Some(&boot_id), *ttl_secs)
                     .await
@@ -1249,10 +1402,11 @@ async fn l1_flash_plan(
     target: &ChannelTarget,
     device_id: &str,
     only: Option<&[&str]>,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<(Vec<FlashJob>, Vec<u8>, Tree), Error> {
-    let observed = read_rig_state(rig_url, insecure, ca_cert_pem).await?;
+    let observed = read_rig_state(rig_url, dialect, insecure, ca_cert_pem).await?;
     // The vehicle's self-report flows up as the source of truth (the tower records
     // it; reconciliation stays on the vehicle).
     let current_state =
@@ -1319,6 +1473,7 @@ pub async fn build_flash_plan(
     target: &ChannelTarget,
     device_id: &str,
     only: Option<&[&str]>,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<(FlashPlan, Vec<u8>), Error> {
@@ -1329,6 +1484,7 @@ pub async fn build_flash_plan(
         target,
         device_id,
         only,
+        dialect,
         insecure,
         ca_cert_pem,
     )
@@ -1353,6 +1509,7 @@ pub async fn flash_execute(
     only: Option<&[&str]>,
     reboot_to_activate: bool,
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<FlashResult, Error> {
@@ -1363,6 +1520,7 @@ pub async fn flash_execute(
         target,
         device_id,
         only,
+        dialect,
         insecure,
         ca_cert_pem,
     )
@@ -1389,9 +1547,11 @@ pub async fn flash_execute(
         insecure,
         ca_cert_pem.map(|c| c.to_vec()),
     )
+    .with_dialect(dialect)
     .with_force_ecu_reset(reboot_to_activate)
     .with_base_resolver(Arc::new(ProbingBaseResolver::new(
         rig_url,
+        dialect,
         insecure,
         ca_cert_pem,
     )));
@@ -1428,6 +1588,7 @@ pub async fn campaign_execute(
     device_id: &str,
     no_commit: bool,
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
     // Restrict the campaign to a set of components (BARE ids, e.g. ["host"]) —
@@ -1447,10 +1608,16 @@ pub async fn campaign_execute(
         device_id,
         no_commit,
         token,
+        dialect,
         insecure,
         ca_cert_pem,
         only,
-        Arc::new(ProbingBaseResolver::new(rig_url, insecure, ca_cert_pem)),
+        Arc::new(ProbingBaseResolver::new(
+            rig_url,
+            dialect,
+            insecure,
+            ca_cert_pem,
+        )),
     )
     .await
 }
@@ -1466,6 +1633,7 @@ pub async fn campaign_execute_with_resolver(
     device_id: &str,
     no_commit: bool,
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
     only: Option<&[&str]>,
@@ -1481,6 +1649,7 @@ pub async fn campaign_execute_with_resolver(
         target,
         device_id,
         only,
+        dialect,
         insecure,
         ca_cert_pem,
     )
@@ -1564,6 +1733,7 @@ pub async fn campaign_execute_with_resolver(
         insecure,
         ca_cert_pem.map(|c| c.to_vec()),
     )
+    .with_dialect(dialect)
     .with_base_resolver(base_resolver);
     let report = engine.run_campaign(steps, &CameUp, no_commit).await?;
     Ok(report.ecus.iter().map(component_result).collect())
@@ -1593,6 +1763,7 @@ pub async fn flash_keystore(
     hsm_suit: Vec<u8>,
     trust_anchor: Vec<u8>,
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<FlashResult, Error> {
@@ -1601,20 +1772,28 @@ pub async fn flash_keystore(
         hsm_suit,
         trust_anchor,
         token,
+        dialect,
         insecure,
         ca_cert_pem,
-        Arc::new(ProbingBaseResolver::new(rig_url, insecure, ca_cert_pem)),
+        Arc::new(ProbingBaseResolver::new(
+            rig_url,
+            dialect,
+            insecure,
+            ca_cert_pem,
+        )),
     )
     .await
 }
 
 /// [`flash_keystore`], following the device across the node restart with
 /// `base_resolver` instead of the default [`ProbingBaseResolver`] over `rig_url`.
+#[allow(clippy::too_many_arguments)] // flash_keystore's arguments + the resolver
 pub async fn flash_keystore_with_resolver(
     rig_url: &str,
     hsm_suit: Vec<u8>,
     trust_anchor: Vec<u8>,
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
     base_resolver: Arc<dyn BaseResolver>,
@@ -1626,6 +1805,7 @@ pub async fn flash_keystore_with_resolver(
         trust_anchor,
         token.clone(),
         token,
+        dialect,
         insecure,
         ca_cert_pem,
         base_resolver,
@@ -1651,6 +1831,7 @@ pub async fn flash_keystore_activated(
     trust_anchor: Vec<u8>,
     install_token: RigToken,
     activation_token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
     base_resolver: Arc<dyn BaseResolver>,
@@ -1661,6 +1842,7 @@ pub async fn flash_keystore_activated(
         trust_anchor,
         Arc::new(install_token),
         Arc::new(activation_token),
+        dialect,
         insecure,
         ca_cert_pem,
         base_resolver,
@@ -1682,6 +1864,7 @@ async fn flash_keystore_with_tokens(
     trust_anchor: Vec<u8>,
     install_token: Arc<dyn TokenSource>,
     activation_token: Arc<dyn TokenSource>,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
     base_resolver: Arc<dyn BaseResolver>,
@@ -1702,6 +1885,7 @@ async fn flash_keystore_with_tokens(
         insecure,
         ca_cert_pem.map(|c| c.to_vec()),
     )
+    .with_dialect(dialect)
     .with_base_resolver(base_resolver.clone());
     let mut ecus = installer.stage_all(&plan).await?;
     let base = installer.server_url();
@@ -1714,6 +1898,7 @@ async fn flash_keystore_with_tokens(
             insecure,
             ca_cert_pem.map(|c| c.to_vec()),
         )
+        .with_dialect(dialect)
         .with_base_resolver(base_resolver.clone())
     };
     if base.starts_with("http://") {
@@ -1780,10 +1965,11 @@ pub async fn flash_reset(
     component: &str,
     update_id: &str,
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<String, Error> {
-    let engine = verdict_engine(rig_url, token, false, insecure, ca_cert_pem);
+    let engine = verdict_engine(rig_url, token, false, dialect, insecure, ca_cert_pem);
     let mut ecus = [ecu_status(component, update_id, EcuState::Staged)];
     engine.reset_all(&mut ecus).await?;
     Ok(format!("{:?}", ecus[0].state))
@@ -1795,10 +1981,11 @@ pub async fn flash_commit(
     component: &str,
     update_id: &str,
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<String, Error> {
-    let engine = verdict_engine(rig_url, token, false, insecure, ca_cert_pem);
+    let engine = verdict_engine(rig_url, token, false, dialect, insecure, ca_cert_pem);
     let mut ecus = [ecu_status(component, update_id, EcuState::Activated)];
     engine.commit_all(&mut ecus).await?;
     Ok(format!("{:?}", ecus[0].state))
@@ -1810,10 +1997,11 @@ pub async fn flash_rollback(
     component: &str,
     update_id: &str,
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<String, Error> {
-    let engine = verdict_engine(rig_url, token, false, insecure, ca_cert_pem);
+    let engine = verdict_engine(rig_url, token, false, dialect, insecure, ca_cert_pem);
     let mut ecus = [ecu_status(component, update_id, EcuState::Activated)];
     engine.rollback_all(&mut ecus).await?;
     Ok(format!("{:?}", ecus[0].state))
@@ -1827,10 +2015,11 @@ pub async fn flash_commit_all(
     rig_url: &str,
     updates: &[(String, String)],
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<Vec<(String, String)>, Error> {
-    let engine = verdict_engine(rig_url, token, true, insecure, ca_cert_pem);
+    let engine = verdict_engine(rig_url, token, true, dialect, insecure, ca_cert_pem);
     let mut ecus: Vec<EcuStatus> = updates
         .iter()
         .map(|(c, id)| ecu_status(c, id, EcuState::Activated))
@@ -1847,10 +2036,11 @@ pub async fn flash_rollback_all(
     rig_url: &str,
     updates: &[(String, String)],
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<Vec<(String, String)>, Error> {
-    let engine = verdict_engine(rig_url, token, true, insecure, ca_cert_pem);
+    let engine = verdict_engine(rig_url, token, true, dialect, insecure, ca_cert_pem);
     let mut ecus: Vec<EcuStatus> = updates
         .iter()
         .map(|(c, id)| ecu_status(c, id, EcuState::Activated))
@@ -1869,10 +2059,11 @@ pub async fn flash_rollback_all(
 pub async fn flash_commit_trials(
     rig_url: &str,
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<(), Error> {
-    verdict_engine(rig_url, token, true, insecure, ca_cert_pem)
+    verdict_engine(rig_url, token, true, dialect, insecure, ca_cert_pem)
         .commit_node_trials()
         .await?;
     Ok(())
@@ -1882,10 +2073,11 @@ pub async fn flash_commit_trials(
 pub async fn flash_rollback_trials(
     rig_url: &str,
     token: RigToken,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<(), Error> {
-    verdict_engine(rig_url, token, true, insecure, ca_cert_pem)
+    verdict_engine(rig_url, token, true, dialect, insecure, ca_cert_pem)
         .rollback_node_trials()
         .await?;
     Ok(())
@@ -1915,6 +2107,7 @@ fn verdict_engine(
     rig_url: &str,
     token: RigToken,
     force_ecu_reset: bool,
+    dialect: Dialect,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> FlashEngine {
@@ -1926,9 +2119,11 @@ fn verdict_engine(
         insecure,
         ca_cert_pem.map(|c| c.to_vec()),
     )
+    .with_dialect(dialect)
     .with_force_ecu_reset(force_ecu_reset)
     .with_base_resolver(Arc::new(ProbingBaseResolver::new(
         rig_url,
+        dialect,
         insecure,
         ca_cert_pem,
     )))
