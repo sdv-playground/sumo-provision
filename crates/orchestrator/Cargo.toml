@@ -25,6 +25,12 @@ tokio = { workspace = true }
 # structured log of each component's push decision (copy-forward vs full).
 tracing = { workspace = true }
 
+[features]
+# The SOVD trees, forwarded to the engine and sovd-client (at least one).
+default = ["dialect-legacy", "dialect-v1"]
+dialect-legacy = ["sovd-client/dialect-legacy", "sumo-sovd-flash-engine/dialect-legacy"]
+dialect-v1 = ["sovd-client/dialect-v1", "sumo-sovd-flash-engine/dialect-v1"]
+
 [dev-dependencies]
 # build a signed L1 (campaign of L2 images) in-test to exercise the fan-out decode.
 sumo-offboard = { workspace = true }

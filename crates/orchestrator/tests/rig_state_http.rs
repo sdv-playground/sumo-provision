@@ -1,4 +1,6 @@
 //! Exercise the rig-state projection through the same SOVD HTTP client used in production.
+//! The fixture serves the legacy tree.
+#![cfg(feature = "dialect-legacy")]
 
 use axum::{
     extract::{Path, State},
@@ -6,7 +8,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use orchestrator::read_rig_state;
+use orchestrator::{read_rig_state, Dialect};
 use serde_json::{json, Value};
 use sovd_client::testing::TestServer;
 
@@ -105,7 +107,7 @@ async fn rig_state_keeps_advertised_component_without_installed_manifest() {
         include_vm2: true,
     })
     .await;
-    let tree = read_rig_state(&server.base_url(), false, None)
+    let tree = read_rig_state(&server.base_url(), Dialect::Legacy, false, None)
         .await
         .expect("read both components");
     assert_eq!(tree.entities.len(), 2);
@@ -128,7 +130,7 @@ async fn rig_state_preserves_installed_content_and_admin_state() {
         (AdminObservation::Missing, None),
     ] {
         let server = server(observation).await;
-        let tree = read_rig_state(&server.base_url(), false, None)
+        let tree = read_rig_state(&server.base_url(), Dialect::Legacy, false, None)
             .await
             .expect("read rig state");
         let vm = &tree.entities["vm1"];
@@ -149,7 +151,7 @@ async fn rig_state_preserves_installed_content_and_admin_state() {
 async fn malformed_or_failed_admin_observation_is_not_a_successful_read() {
     for observation in [AdminObservation::Malformed, AdminObservation::Failure] {
         let server = server(observation).await;
-        let error = read_rig_state(&server.base_url(), false, None)
+        let error = read_rig_state(&server.base_url(), Dialect::Legacy, false, None)
             .await
             .expect_err("invalid administrative observation must fail");
         let message = error.to_string();
@@ -164,7 +166,7 @@ async fn malformed_or_failed_admin_observation_is_not_a_successful_read() {
 async fn rig_state_probes_http_after_https_transport_failure() {
     let server = server(AdminObservation::Disabled).await;
     let https_url = server.base_url().replacen("http://", "https://", 1);
-    let tree = read_rig_state(&https_url, false, None)
+    let tree = read_rig_state(&https_url, Dialect::Legacy, false, None)
         .await
         .expect("fall back to the live HTTP scheme");
     assert_eq!(tree.entities["vm1"].admin_disabled, Some(true));

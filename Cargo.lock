@@ -2500,7 +2500,7 @@ dependencies = [
 [[package]]
 name = "sovd-client"
 version = "0.1.0"
-source = "git+https://github.com/sdv-playground/SOVDd.git?tag=v0.1.15#84746bbec313380ab4a026a8d88b09dcde03155f"
+source = "git+https://github.com/sdv-playground/SOVDd.git?tag=v0.1.16#5c366699e364f1c5066b7c4a6e902448000f30fd"
 dependencies = [
  "anyhow",
  "axum",
@@ -2523,7 +2523,7 @@ dependencies = [
 [[package]]
 name = "sovd-core"
 version = "0.1.0"
-source = "git+https://github.com/sdv-playground/SOVDd.git?tag=v0.1.15#84746bbec313380ab4a026a8d88b09dcde03155f"
+source = "git+https://github.com/sdv-playground/SOVDd.git?tag=v0.1.16#5c366699e364f1c5066b7c4a6e902448000f30fd"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2835,7 +2835,7 @@ dependencies = [
 [[package]]
 name = "sumo-sovd-flash-engine"
 version = "0.1.0"
-source = "git+https://github.com/sdv-playground/sumo-sovd.git?branch=main#da64dbb0c5e1a2dae2bd1e7dfb228dbb448c1372"
+source = "git+https://github.com/sdv-playground/sumo-sovd.git?branch=main#1e278158dbc1199d1d42c9f66d2cf87a01d21124"
 dependencies = [
  "async-trait",
  "reqwest",
