@@ -26,7 +26,7 @@ orchestrator = { path = "crates/orchestrator", default-features = false }
 sovd-client = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.19", default-features = false }
 # external — shared SOVD flash execution engine (FlashPlan → guard → stage →
 # reset → verdict). rig is a thin adapter over it; campaign + onboard share it.
-sumo-sovd-flash-engine = { git = "https://github.com/sdv-playground/sumo-sovd.git", branch = "main", default-features = false }
+sumo-sovd-flash-engine = { git = "https://github.com/sdv-playground/sumo-sovd.git", tag = "v0.1.0", default-features = false }
 # external — HSM keystore schema (HsmKeystore / KeySlot / payload::encode + the
 # factory signing keys + KeyRole). default-features=false → schema + enums only
 # (no suit/crypto, no sumo-rs pull). Tower 1 mints the keystore against this.
