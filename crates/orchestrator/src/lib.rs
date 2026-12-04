@@ -1976,6 +1976,8 @@ pub async fn flash_reset(
 }
 
 /// Commit a staged update once its trial boot is healthy: re-attach and commit.
+/// On `/v1` the verdict is the node's (`x-update-commit`): it settles the node's
+/// whole open trial, not only `component`'s update.
 pub async fn flash_commit(
     rig_url: &str,
     component: &str,
@@ -1992,6 +1994,8 @@ pub async fn flash_commit(
 }
 
 /// Roll a staged update back: re-attach and revert to the prior bank.
+/// On `/v1` the verdict is the node's (`x-update-rollback`): it settles the
+/// node's whole open trial, not only `component`'s update.
 pub async fn flash_rollback(
     rig_url: &str,
     component: &str,
