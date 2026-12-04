@@ -326,6 +326,9 @@ enum RigCmd {
         only: Option<String>,
     },
     /// Commit a staged update once its trial boot is healthy.
+    ///
+    /// On the `/v1` tree this is the node verdict: it commits the node's whole
+    /// open trial, not only this component's update.
     Commit {
         /// Component to commit (e.g. `vm1`).
         #[arg(long)]
@@ -337,6 +340,9 @@ enum RigCmd {
         auth: AuthArgs,
     },
     /// Roll a staged update back.
+    ///
+    /// On the `/v1` tree this is the node verdict: it rolls back the node's
+    /// whole open trial, not only this component's update.
     Rollback {
         /// Component to roll back.
         #[arg(long)]
