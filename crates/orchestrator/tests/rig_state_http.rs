@@ -116,6 +116,7 @@ async fn rig_state_keeps_advertised_component_without_installed_manifest() {
     let vm2 = &tree.entities["vm2"];
     assert!(vm2.parts.is_empty());
     assert!(vm2.version.is_none());
+    assert!(vm2.installed_label.is_none());
     assert_eq!(vm2.admin_disabled, None); // non-disableable component
     let mode = vm2.update_mode.as_ref().expect("reported capability");
     assert_eq!(mode.mode, "banked");
@@ -136,6 +137,7 @@ async fn rig_state_preserves_installed_content_and_admin_state() {
         let vm = &tree.entities["vm1"];
         assert_eq!(vm.kind, "vm");
         assert_eq!(vm.version.as_deref(), Some("guest 1.2"));
+        assert_eq!(vm.installed_label.as_deref(), Some("1.2"));
         assert_eq!(vm.admin_disabled, expected_disabled);
         assert_eq!(vm.parts.len(), 1);
         assert_eq!(vm.parts[0].id, "/app.bin");

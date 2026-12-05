@@ -365,6 +365,9 @@ pub async fn read_rig_state(
         if let Some(m) = read_installed(&client, &c.id).await? {
             let label = format!("{} {}", m.identity.name, m.identity.version);
             entity.version = Some(label.trim().to_string());
+            if !m.identity.version.is_empty() {
+                entity.installed_label = Some(m.identity.version);
+            }
             entity.parts = installed_files_to_parts(sovd_url, &c.id, m.files);
         }
         entity.update_mode = read_update_mode(&client, &c.id).await?;
@@ -523,6 +526,11 @@ pub struct ComponentApply {
     /// (irreversible), `None` = not reported. Drives the campaign's step grouping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_rollback: Option<bool>,
+    /// The release name the unit shows when this component needs a rename
+    /// ([`wire::needs_rename`]): same content, different name — a manifest-only
+    /// push, so it is work even when nothing ships.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
 }
 
 /// Total bytes a component would ship (sum of its resolved blob sizes).
@@ -569,9 +577,12 @@ impl ApplyPlan {
             .collect()
     }
 
-    /// True when nothing ships — the rig already matches the channel.
+    /// True when nothing ships and nothing needs a rename — the rig already
+    /// matches the channel.
     pub fn is_noop(&self) -> bool {
-        self.components.iter().all(|c| c.ship.is_empty())
+        self.components
+            .iter()
+            .all(|c| c.ship.is_empty() && c.renamed_from.is_none())
     }
 }
 
@@ -698,16 +709,18 @@ pub async fn apply_plan(
             }
         }
         if !ship.is_empty() || reuse > 0 {
+            let seen = observed.entities.get(path);
             components.push(ComponentApply {
                 entity: path.clone(),
                 version: entity.version.clone(),
                 ship,
                 reuse,
-                supports_rollback: observed
-                    .entities
-                    .get(path)
+                supports_rollback: seen
                     .and_then(|e| e.update_mode.as_ref())
                     .map(|m| m.supports_rollback),
+                renamed_from: seen
+                    .filter(|e| wire::needs_rename(entity, e))
+                    .and_then(|e| e.installed_label.clone()),
             });
         }
     }
@@ -2591,6 +2604,63 @@ mod tests {
             "the signed L2 is still pushed"
         );
         assert_eq!(blobs.fetches(), 0, "copy-forward fetches no ciphertext");
+    }
+
+    /// Rename-only component (same digests, banked, the unit shows another
+    /// release name) → the tower includes its L2 and the push is manifest-only;
+    /// the job list is not empty.
+    #[tokio::test]
+    async fn l1_jobs_renamed_component_pushes_manifest_only() {
+        let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+        let (ok, dk) = (ContentHash::of(b"k-ct"), ContentHash::of(b"k-pt"));
+        let l1 = l1_one_component(&key, "vm1", &[("kernel", ok, dk)]);
+
+        let mut observed = observed_of("vm1", &[("boot.img", dk)]);
+        let vm1 = observed.entities.get_mut("vm1").unwrap();
+        vm1.installed_label = Some("1.0".into());
+        vm1.update_mode = Some(UpdateMode {
+            mode: "banked".into(),
+            supports_rollback: true,
+            dual_bank: true,
+            reset_kind: String::new(),
+        });
+        let desired = Entity {
+            version: Some("2.0".into()),
+            parts: vec![Part {
+                kind: "file".into(),
+                id: "kernel".into(),
+                content: dk,
+            }],
+            ..Default::default()
+        };
+        assert!(wire::needs_rename(&desired, &observed.entities["vm1"]));
+
+        let blobs = FakeBlobs::new();
+        let jobs = l1_jobs(&blobs, fanout_l1(&l1).unwrap(), &observed, None)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1, "the plan is not empty");
+        assert!(jobs[0].payloads.is_empty(), "manifest-only: no payloads");
+        assert_eq!(blobs.fetches(), 0);
+    }
+
+    /// A rename-only apply plan ships nothing but is not a no-op.
+    #[test]
+    fn apply_plan_rename_only_is_not_noop() {
+        let mut plan = ApplyPlan {
+            components: vec![ComponentApply {
+                entity: "vm1".into(),
+                version: Some("2.0".into()),
+                ship: vec![],
+                reuse: 1,
+                supports_rollback: Some(true),
+                renamed_from: None,
+            }],
+            ..Default::default()
+        };
+        assert!(plan.is_noop());
+        plan.components[0].renamed_from = Some("1.0".into());
+        assert!(!plan.is_noop());
     }
 
     /// Changed component → a full job: every declared part's ciphertext is fetched
