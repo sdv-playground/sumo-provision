@@ -2606,7 +2606,7 @@ mod tests {
         assert_eq!(blobs.fetches(), 0, "copy-forward fetches no ciphertext");
     }
 
-    /// Rename-only component (same digests, banked, the unit shows another
+    /// Rename-only component (same digests, takes a rename, the unit shows another
     /// release name) → the tower includes its L2 and the push is manifest-only;
     /// the job list is not empty.
     #[tokio::test]
@@ -2623,6 +2623,7 @@ mod tests {
             supports_rollback: true,
             dual_bank: true,
             reset_kind: String::new(),
+            rename_in_place: true,
         });
         let desired = Entity {
             version: Some("2.0".into()),

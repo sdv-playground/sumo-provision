@@ -1276,16 +1276,18 @@ mod tests {
         assert_eq!(skp, vec!["vm1", "vm2"], "every component skipped");
     }
 
-    /// Equal content but a different release name on a banked unit ⇒ included
+    /// Equal content but a different release name on a unit that takes a
+    /// rename ⇒ included
     /// (manifest-only rename push); an equal name, or a report without
     /// `installed_label`, is still skipped as agreed. Ids remapped throughout.
     #[test]
     fn partition_includes_renamed_skips_equal_label_and_unlabelled() {
-        let banked = || wire::UpdateMode {
+        let renamable = || wire::UpdateMode {
             mode: "banked".into(),
             supports_rollback: true,
             dual_bank: true,
             reset_kind: String::new(),
+            rename_in_place: true,
         };
         let labelled = |label: &str| {
             let mut e = wentity(vec![wpart("kernel", b"K")]);
@@ -1300,7 +1302,7 @@ mod tests {
         let shows = |label: Option<&str>| {
             let mut e = wentity(vec![wpart("boot.img", b"K")]);
             e.installed_label = label.map(Into::into);
-            e.update_mode = Some(banked());
+            e.update_mode = Some(renamable());
             e
         };
         let reported = wtree(vec![

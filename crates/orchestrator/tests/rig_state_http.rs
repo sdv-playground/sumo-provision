@@ -48,7 +48,8 @@ async fn data(Path((component, param)): Path<(String, String)>) -> (StatusCode, 
             StatusCode::OK,
             Json(json!({"did": null, "value": {
                 "update_mode": "banked", "supports_rollback": true,
-                "dual_bank": true, "reset_kind": "requires_ecu_reset"
+                "dual_bank": true, "reset_kind": "requires_ecu_reset",
+                "rename_in_place": true
             }})),
         ),
         _ => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))),
@@ -121,6 +122,7 @@ async fn rig_state_keeps_advertised_component_without_installed_manifest() {
     let mode = vm2.update_mode.as_ref().expect("reported capability");
     assert_eq!(mode.mode, "banked");
     assert!(mode.supports_rollback);
+    assert!(mode.rename_in_place);
 }
 
 #[tokio::test]

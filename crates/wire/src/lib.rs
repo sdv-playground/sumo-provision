@@ -243,6 +243,10 @@ pub struct UpdateMode {
     /// `"local"`, `"requires_ecu_reset"`, or `"none"`.
     #[serde(default)]
     pub reset_kind: String,
+    /// The unit stages an update that changes only the identity of what the
+    /// active bank holds in place, owing no restart. Absent = `false`.
+    #[serde(default)]
+    pub rename_in_place: bool,
 }
 
 /// A node in the vehicle tree and the [`Part`]s installed on it. The tree's
@@ -254,7 +258,8 @@ pub struct Entity {
     pub kind: String,
     /// Human-readable version label — display only; the [`diff`] ignores it. On
     /// a desired (release) entity it is the release label; a difference is drift
-    /// only through [`installed_label`](Self::installed_label) ([`needs_rename`]).
+    /// only through [`installed_label`](Self::installed_label), for a component
+    /// that takes a rename ([`needs_rename`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// The version string the unit's installed manifest shows, verbatim. Set only
@@ -465,19 +470,20 @@ pub fn holds_all_contents(observed: &[Part], desired: &[Part]) -> bool {
 /// - `desired.version` (the release label) is set and not blank;
 /// - `observed.installed_label` is set and differs from it (plain string
 ///   equality, no parsing or normalisation);
-/// - `observed` reports `update_mode` `"banked"`.
+/// - `observed` states [`UpdateMode::rename_in_place`].
 ///
 /// Only a unit that says what it shows can be renamed; a blank target label
 /// makes the unit show its own fallback, which can never be equal; a rename is
-/// carried by a manifest-only push, which only a banked component takes.
+/// sent only to a component that states it takes one, so any other unit
+/// behaves exactly as before.
 pub fn needs_rename(desired: &Entity, observed: &Entity) -> bool {
-    let banked = observed
+    let takes_rename = observed
         .update_mode
         .as_ref()
-        .is_some_and(|m| m.mode == "banked");
+        .is_some_and(|m| m.rename_in_place);
     let label = desired.version.as_deref().filter(|v| !v.trim().is_empty());
     !desired.disabled
-        && banked
+        && takes_rename
         && !desired.parts.is_empty()
         && desired.parts.len() == observed.parts.len()
         && holds_all_contents(&observed.parts, &desired.parts)
@@ -800,23 +806,24 @@ mod model_tests {
         assert_eq!(plan.reused().count(), 0);
     }
 
-    fn banked() -> UpdateMode {
+    fn renamable() -> UpdateMode {
         UpdateMode {
             mode: "banked".into(),
             supports_rollback: true,
             dual_bank: true,
             reset_kind: "requires_ecu_reset".into(),
+            rename_in_place: true,
         }
     }
 
-    /// A desired vm1 labelled `2.0` and an observed banked vm1 with the same
-    /// content showing `1.0` — the rename case each negative test perturbs.
+    /// A desired vm1 labelled `2.0` and an observed vm1 that takes a rename, with
+    /// the same content, showing `1.0` — the case each negative test perturbs.
     fn rename_pair() -> (Entity, Entity) {
         let mut desired = entity("vm", vec![part("file", "kernel", b"k")]);
         desired.version = Some("2.0".into());
         let mut observed = entity("vm", vec![part("file", "kernel", b"k")]);
         observed.installed_label = Some("1.0".into());
-        observed.update_mode = Some(banked());
+        observed.update_mode = Some(renamable());
         (desired, observed)
     }
 
@@ -849,8 +856,14 @@ mod model_tests {
                 o.parts.push(part("file", "extra", b"e"))
             }),
             ("mode absent", |_, o| o.update_mode = None),
-            ("not banked", |_, o| {
-                o.update_mode.as_mut().unwrap().mode = "singleshot".into()
+            ("banked, rename_in_place false", |_, o| {
+                o.update_mode.as_mut().unwrap().rename_in_place = false
+            }),
+            ("banked, rename_in_place absent", |_, o| {
+                o.update_mode = serde_json::from_str(
+                    r#"{"update_mode":"banked","supports_rollback":true,"dual_bank":true}"#,
+                )
+                .unwrap()
             }),
             ("desired disabled", |d, _| d.disabled = true),
         ];
@@ -873,6 +886,16 @@ mod model_tests {
         );
         assert_eq!(d.parts.len(), 1);
         assert_eq!(d.parts[0].change, Change::Changed);
+    }
+
+    #[test]
+    fn update_mode_without_rename_in_place_is_false() {
+        let m: UpdateMode = serde_json::from_str(
+            r#"{"update_mode":"banked","supports_rollback":true,"dual_bank":true,"reset_kind":"local"}"#,
+        )
+        .unwrap();
+        assert!(!m.rename_in_place);
+        assert!(m.dual_bank);
     }
 
     #[test]
