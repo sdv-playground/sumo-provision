@@ -12,14 +12,16 @@ and software updates into a button-press, instead of hand-run per-rig scripts.
 
 - **Tower 1 — Identity & Key Authority** (`sumo-ca`): device identity and key
   material. Blind to software.
-- **Tower 2 — Software & Signing** (`sumo-hub`): content store, channels, the
-  digital twin, and the software signing key.
+- **Tower 2 — Software & Signing** (`sumo-hub`): content store, releases,
+  channels, and the software signing key. It keeps no per-rig state.
 - **Orchestrator**: the only component that talks to both a tower and a rig —
   reports rig state, asks for an update, and flashes over SOVD.
 
 Neither tower ever connects to a rig; the orchestrator is the single dual-homed
 component. The full rationale, wire contracts, and crypto model are in
 [`architecture.md`](architecture.md) — the living source of truth for this repo.
+What the parts do together during an update, from release to verdict, is in
+[`update-behaviour.md`](update-behaviour.md).
 
 ## Status
 
@@ -30,7 +32,8 @@ that document.
 ## Stack
 
 Rust · Docker (`docker-compose` for local bring-up) · Postgres (metadata) ·
-S3-compatible object store (blobs) · soft-HSM (keys).
+filesystem blob store (ciphertext blobs) · on-disk key files (CA and signing
+keys).
 
 ## Setup (Ubuntu 24.04)
 
@@ -48,13 +51,34 @@ Idempotent — safe to re-run.
 ```
 
 Builds and starts both towers (`sumo-ca` on `:8080`, `sumo-hub` on `:8081`) plus
-the backing services (postgres, minio), then waits. Press Ctrl-C to shut
-everything down cleanly. Probe a tower with:
+the backing services (postgres, minio — minio is started but no tower uses it;
+blobs live under `data/blobs`), then waits. Press Ctrl-C to shut everything
+down cleanly. Probe a tower with:
 
 ```sh
 cargo run -p cli -- hub ping            # Tower 2 health/version
 cargo run -p cli -- hub publish FILE    # publish an artifact
+cargo run -p cli -- hub channel NAME    # a channel's desired vehicle tree
+cargo run -p cli -- ca ping             # Tower 1 health/version
 ```
+
+Drive a rig over SOVD (`--url` / `SUMO_RIG_URL`):
+
+```sh
+cargo run -p cli -- rig state                        # the observed vehicle tree
+cargo run -p cli -- rig diff --channel NAME [--plan] # rig vs a channel
+cargo run -p cli -- rig campaign --channel NAME --device-id ID [--execute] [--no-commit]
+cargo run -p cli -- rig commit-trials --device-id ID    # node verdict: commit the open trial
+cargo run -p cli -- rig rollback-trials --device-id ID  # node verdict: roll it back
+cargo run -p cli -- rig install-keystore --suit FILE --device-id ID  # from `ca mint-keystore`
+```
+
+The commands that write to the rig take `--device-id` and a token
+(`--token`, or `--minter-url` + `--operator-token`); `rig campaign` narrows a
+channel that serves several targets with `--device` / `--architecture`. `--dialect v1|legacy` (`SUMO_SOVD_DIALECT`)
+picks the SOVD tree the CLI speaks to the rig: `v1` is ISO 17978-3, `legacy`
+the original tree. There is no fallback from one to the other. Both are built
+by default (cargo features `dialect-v1`, `dialect-legacy`).
 
 ### Container image
 
