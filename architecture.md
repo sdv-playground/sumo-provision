@@ -1,7 +1,10 @@
 # sumo-provision — architecture
 
 > **Status:** living document. Keep it current as the code evolves.
-> **Last updated:** 2026-07-18
+> **Last updated:** 2026-12-06
+>
+> This document describes the parts. What the parts do together during an
+> update, step by step, is in [`update-behaviour.md`](update-behaviour.md).
 >
 > ## ⚠ Scope: development / test infrastructure only
 > `sumo-provision` is for provisioning and updating **lab rigs** during
@@ -93,20 +96,57 @@ Binary: `sumo-ca`.
 
 ### Owns / holds / knows / blind-to
 - **Owns** the identity roster — which rigs exist — keyed by the device CSR.
-- **Holds** the **key-authority** private key, in an HSM it fronts (a soft-HSM in
-  dev). Signs identity / keystore envelopes. Keys never leave the HSM: the
-  provider exposes operations (`sign`, `unwrap`), never "give me the bytes."
+- **Holds** three CA private keys — key-authority, identity, delegation — as
+  on-disk key files (see *Authorities* below). Moving them behind an HSM
+  provider that exposes operations (`sign`, `unwrap`), never "give me the
+  bytes," is deferred (§7, §9).
 - **Knows** **sw-authority public keys only** — enough to provision them into a
-  rig's HSM as trust anchors. This is the "register the sw-authority" step.
+  rig's HSM as trust anchors. T1 does not store it: the caller passes Tower 2's
+  signer public key in with each keystore request, so T1 stays software-blind.
 - **Blind to** software, versions, and the anti-rollback security version. T1
   never signs software and never sees a channel.
 
 ### Identity roster
-The inventory entry is the device identity (CSR / public key) plus dev metadata:
-a label, an owner, and the rig's SOVD URL so the orchestrator can reach it.
-Registration is "POST this CSR." Note: the roster is *identity only*. **What
+The inventory entry is the device identity — an id, a model, an enrollment
+status and the `device-decrypt` public key (from which the roster derives the
+device's ECU id) — plus the leaf certificates issued per key slot. The rig's
+SOVD URL is not stored; the caller supplies it. Registration is "POST this
+id," enrollment "POST this CSR." Note: the roster is *identity only*. **What
 software is on a rig is observed from the rig itself (§4.4) — never stored
 in T1.**
+
+### Authorities (as built)
+Three CAs, each a P-256 key + self-signed root, generated on first run as
+on-disk files (`SUMO_CA_KEY`/`SUMO_CA_CERT`, `SUMO_IDENTITY_KEY`/`_CERT`,
+`SUMO_DELEGATION_KEY`/`_CERT`), kept apart so no trust domain overlaps another:
+
+- **key-authority** — its public key is the `key-authority` anchor in every
+  keystore (and, for now, the default for the other issuer anchors). In the
+  code today its private key signs nothing.
+- **identity** — signs the device leaf certificates issued at enrollment
+  (`tls-identity` gets the mTLS profile: clientAuth + serverAuth + SAN). Its
+  root is what `GET /admin/ca/cert` serves and what a node pins to verify a
+  peer's leaf.
+- **delegation** — signs delegated capability grants: the workshop minter's
+  leaf, whose scopes (e.g. `reset:execute`) ride in a delegated-rights
+  extension. Its root goes into every keystore as the delegated-token anchor.
+
+### The key store envelope
+`POST /admin/devices/{id}/keystore` builds a SUIT envelope (component
+`["hsm","keys"]`, integrated `#hsm-keys` payload) holding the HSM keystore:
+
+- one slot per mandatory key role — trust-anchor slots carry a public key
+  (`sw-authority` = the caller-supplied Tower 2 signer key; the factory-reset
+  issuer = the well-known factory key; the rest = the key-authority key),
+  device-generated slots carry none;
+- the device's `tls-identity` leaf, once that slot has been enrolled;
+- the delegation root as a pinned trust anchor;
+- the security version (anti-rollback floor and sequence number).
+
+The payload is encrypted to the device's registered `device-decrypt` key and
+the envelope is signed with the **well-known factory key** (P-256 scalar 1),
+which a factory-fresh HSM accepts for its first install — not with the
+key-authority key.
 
 ### Enrollment / bootstrap (dev-simple)
 No factory-floor ceremony. The trust root is "whoever can reach the rig's
@@ -115,22 +155,33 @@ factory-reset and CSR endpoints," which for a lab rig is acceptable.
 1. Orchestrator factory-resets the rig → it wipes its HSM keystore, banks, and NV
    state and comes back clean.
 2. The empty rig generates a fresh device key pair and serves a CSR.
-3. Orchestrator fetches the CSR and **registers it with T1**.
-4. T1 mints the rig's HSM keystore envelope — key-authority plus the chosen
-   sw-authority public key(s) as trust anchors — signed by the key-authority and
-   encrypted to the rig's CSR public key.
-5. Orchestrator flashes the keystore envelope. The rig is enrolled.
+3. Orchestrator registers the device (`POST /admin/devices`) and **enrolls its
+   `device-decrypt` CSR with T1** — T1 checks proof of possession and records
+   the public key; no certificate.
+4. T1 mints the rig's HSM keystore envelope (above), with the sw-authority
+   public key the caller fetched from T2 and passed in.
+5. Orchestrator flashes the keystore envelope (§5). The rig is enrolled. A
+   `tls-identity` CSR enrolled later gets a leaf, and a re-minted keystore then
+   carries it.
 
 T1 never reaches the rig — the CSR and the flash are **relayed by the
 orchestrator**. The device *public* key is public, so relaying it leaks nothing.
 
 ### API (as built — `crates/identity-tower`)
 ```
-POST   /admin/devices               register a CSR → identity record
+POST   /admin/devices               register (or update) a device → identity record
 GET    /devices    /devices/{id}    roster: identity + metadata (NOT software state)
-POST   /admin/devices/{id}/enroll   mint the signed+encrypted HSM keystore envelope
-GET    /admin/ca/cert               the key-authority (CA) certificate
-GET    /admin/ca/trust-bundle       trust anchors to provision into a rig
+POST   /admin/devices/{id}/enroll?key_id=<slot>
+                                    body = the slot's CSR. `device-decrypt` (default):
+                                    a registration, records the pubkey, no cert;
+                                    any other slot: a leaf signed by the identity CA
+POST   /admin/devices/{id}/keystore mint the signed+encrypted HSM keystore envelope
+                                    (body: sw_authority_pubkey, security_version)
+POST   /admin/workshop/delegate-cert
+                                    mint a workshop-delegate leaf + key for the
+                                    requested scopes, signed by the delegation CA
+GET    /admin/ca/cert               the identity-root certificate
+GET    /admin/ca/trust-bundle       named root anchors: `identity`, `delegation`
 GET    /healthz   /version
 ```
 CLI: `ca register / device / enroll / mint-keystore / ca-cert / trust-bundle`;
@@ -206,6 +257,10 @@ layers, outermost first:
   `rename_in_place` in its `x-ota-update-mode`, and whose installed manifest
   shows a release name other than the target's label, is still included (`wire::needs_rename`): the rename is converged by the
   manifest-only push below. Otherwise the version label stays display only.
+  A member the release marks **disabled** gets a signed **disable manifest**
+  (no parts) instead of a flash envelope — only when the unit reports that
+  component enabled (`x-runtime.admin_state`); already disabled, or no
+  admin state reported, it is skipped.
 - **Orchestrator push-diff (fallback):** components the vehicle already holds
   are pushed **manifest-only** (an L2 with no payload bytes), matched by
   digest so bank remaps can't fool it.
@@ -235,7 +290,8 @@ signing key is needed.
 ```
 # dispatch surface (orchestrator)
 POST   /channel-targets/l1        state-in → signed-L1-out: resolve the
-                                  (channel, device, architecture) target,
+                                  (channel, device, architecture) target — or a
+                                  pinned vehicle_release_id (+ optional tree_hash),
                                   skip components current_state already has,
                                   sign per-device; all-agreed → 204
 GET    /channel-targets/tree      the desired wire::Tree (operator preview/diff)
@@ -243,17 +299,31 @@ GET    /blobs/{outer}             ciphertext blob, content-addressed, cacheable
 # publish + admin surface
 POST   /admin/artifacts           publish: ciphertext blob + CEK + hashes
 GET    /admin/artifacts/{inner}   existence check (build steps skip re-uploads)
-POST   /admin/component-releases  mint an L2 (component release)
-POST   /admin/vehicle-releases    mint an L1 tree (whole-vehicle release)
-PUT    /admin/channel-targets     point (channel, device, architecture) → release
-POST   /admin/channels            advance a channel pointer (CI / importer)
+POST   /admin/component-releases  mint an L2 (component release), idempotent on content
+GET    /admin/component-releases  L2 history, newest first (?entity_path=)
+POST   /admin/vehicle-releases    mint an L1 tree (whole-vehicle release; members,
+                                  disabled_members), idempotent on content
+GET    /admin/vehicle-releases    L1 history, newest first (?tag=)
+PUT    /admin/channel-targets     point (channel, device, architecture) → release,
+                                  storing the resolved tree_hash
+GET    /admin/channel-targets     one target's current release + tree_hash
+GET    /admin/channels            every channel target and its current release
 POST   /admin/envelope            per-component signed envelope (re-wrap CEK)
 GET    /admin/signer/pubkey       the sw-authority trust anchor
 GET    /healthz   /version
 ```
 
-A CI importer is just a publisher: it pulls CI artifacts with a CI job token and
-calls the publish surface.
+There is no route that advances a channel: a channel target moves only by
+`PUT /admin/channel-targets`. A CI importer (not built, §10) would be just a
+publisher: it pulls CI artifacts with a CI job token and calls the publish
+surface.
+
+**Pinned targets.** Besides a channel, the L1 request can name an immutable
+vehicle release (`vehicle_release_id`). The tower then requires that release
+to be registered for the request's `(device, architecture)` (`404`
+otherwise), and a supplied `tree_hash` must equal the hash of the release's
+resolved tree (`400` otherwise) — so a caller converges to exactly the release
+it looked at, not to wherever a channel points now.
 
 ### 4.6 The vehicle model & diff
 
@@ -266,7 +336,13 @@ are open strings, so the engine never hardcodes any fleet's component types.
 - **Entity** — a tree node `{ path, kind, parent }`. The tree *is* composition,
   mirroring SOVD's entity hierarchy, so the observed tree is a recursive walk of
   components → sub-entities. Paths carry the shape (`vehicle`, `vm1`,
-  `vm1/sovd/myapp`); the parent of `a/b/c` is `a/b`.
+  `vm1/sovd/myapp`); the parent of `a/b/c` is `a/b`. Beside its parts an entity
+  carries: `version` (on a desired entity, the release label — display only),
+  `installed_label` (observed only: the version string the unit's installed
+  manifest shows, verbatim), `update_mode` (observed, below), `disabled`
+  (desired only: the release disables this member) and `admin_disabled`
+  (observed: the reported admin state; `None` = not reported, treated as
+  non-disableable).
 - **Part** — an updatable unit on an entity `{ kind, id, content_hash }`. The
   unifying move: *everything* updatable is "a logical id + a content hash" — a
   bank file → `(vm1, file, "kernel", sha256)` (what `x-ota-installed-manifest`
@@ -281,6 +357,21 @@ are open strings, so the engine never hardcodes any fleet's component types.
 **The diff** walks observed + desired, aligns entities by path, compares parts by
 `(id, content_hash)` → added / changed / removed, plus entity added / removed.
 It is "what an update would touch" — uniform across files, containers, and blobs.
+An entity with no part change for which `needs_rename` holds is listed in
+`TreeDiff.renamed`. `needs_rename(desired, observed)` is true only when the
+desired member is enabled and has parts, the unit holds exactly the same
+contents (same digests, same part count), the desired label is set and not
+blank, the unit shows an `installed_label` that differs from it (plain string
+equality), and the unit states `rename_in_place`.
+
+**Assessment.** `assess_tree(observed, desired)` folds the diff, renames and
+admin state into one outcome over the components that need work:
+`converged`; `converged_ignoring_device_only` (only entities the unit has and
+the release lacks differ — they are ignored, never removed); `deferred` (every
+component needing work is one the unit does not advertise yet); `actionable`.
+A disabled member that still holds its old content is converged once the unit
+reports it disabled. `apply_plan` carries it, and the CLI's `rig campaign`
+uses it, together with the ship-set, as its "anything to do?" gate.
 
 **Delta & bank isolation.** Flashing is **per-component A/B**: an update writes a
 component's *inactive* bank, then the device copies every file the update did not
@@ -300,7 +391,8 @@ build step's existence check (`GET /admin/artifacts/{inner}`) skips re-uploads.
 
 **Update mode & the no-mix guard.** The device reports each component's update
 capability (`x-ota-update-mode`: `banked`/rollbackable vs `singleshot`/
-irreversible — the HSM keystore). `read_rig_state` carries it on the observed
+irreversible — the HSM keystore — plus its `reset_kind` and whether it takes a
+rename in place, `rename_in_place`). `read_rig_state` carries it on the observed
 tree (`Entity.update_mode`, the device is the source of truth), and the guard
 **rejects a campaign that mixes rollbackable with irreversible** components — a
 rollback would leave the device undefined, so the HSM keystore flashes as its own
@@ -319,27 +411,70 @@ The campaign loop (`orchestrator::campaign_execute`, driven by
 1. **observe** — `read_rig_state` walks the rig's SOVD entity tree into a
    `wire::Tree` (plaintext digests from the installed manifest).
 2. **ask** — `POST /channel-targets/l1` with the observed state; T2 resolves the
-   `(channel, device, architecture)` target, skips agreed components, and
-   returns a per-device **signed L1 campaign** — or `204`, done.
+   `(channel, device, architecture)` target (or, for an embedder that builds
+   `ChannelTarget::pinned`, a vehicle release + tree hash, §4), skips agreed
+   components, and returns a per-device **signed L1 campaign** — or `204`, done.
 3. **fan out** — decode the L1 into per-component L2s; fetch each shipped
    ciphertext from the blob store by content address; unchanged components get
    their L2 manifest-only.
-4. **drive** — group by the device-reported update mode
-   (banked vs singleshot, the no-mix guard first), then run the shared flash
-   engine's campaign lifecycle per step: stage → reset → health-gate →
-   commit/rollback, on one committed baseline.
+4. **drive** — group the jobs into ordered steps by the device-reported update
+   mode: **each singleshot component alone first** (its restart must not
+   interrupt a banked trial), **then all banked components in one step**, whose
+   members are activated together by at most one coalesced node restart. A
+   component the device does not classify counts as banked. The shared flash
+   engine runs each step: no-mix guard → stage → restart → health gate →
+   commit, or rollback and abort the chain; the next step builds on a
+   committed baseline. `no_commit` (`rig campaign --no-commit`) leaves the
+   healthy banked step in trial for a manual verdict. What each phase does and
+   what a restart is owed is stated in
+   [`update-behaviour.md`](update-behaviour.md) §4–5.
 5. **authorize** — every SOVD write carries a JWT bearer. The token comes from
    `--token` or is minted on demand from the workshop minter
    (`client::MinterClient`; `RigToken` re-mints when the rig's boot id moves,
    since reset routes are boot-bound). In-vehicle UDS unlock is **transparent
    and device-side** after token auth — never an orchestrator step.
 
+**Pending trial.** Before it runs a campaign, `rig campaign --execute` reads
+the node's update state (`x-update-state`) and refuses to start while it is
+`RebootPending` or `Trial`, naming the components. The check is in the CLI;
+`campaign_execute` itself does not make it, so an embedder makes its own.
+
+**Verdicts.** `rig commit-trials` / `rig rollback-trials` settle the node's
+whole in-trial set in one verdict, without update ids — the update session is
+the commit unit, never a single component. `rig commit` / `rig rollback`
+take a component and update id; on the `/v1` tree they too are the node's
+verdict and settle the whole open trial.
+
+**Key store install.** `rig install-keystore` (`orchestrator::flash_keystore`)
+installs a T1-minted keystore on the `hsm` component as a singleshot step of
+its own — never mixed with banked components. Staging commits it; it is then
+activated by the restart the component's `reset_kind` declares
+(`requires_ecu_reset` → node restart, `local` → `hsm` alone, none → no
+restart; an unreadable update mode counts as a node restart). Because the node can come back on https where
+it served http before, the engine follows it with the `ProbingBaseResolver`
+(the configured URL, then the same host with the scheme swapped) and reports
+the new base. No bearer is sent over plain HTTP: the restart goes out tokenless
+there; on the legacy tree an older device that refuses it gets the token over
+plain HTTP, on `/v1` that refusal is an error.
+
+### SOVD dialects
+The orchestrator speaks one of two SOVD trees to a rig: **`/v1`** (ISO
+17978-3) or the **legacy** tree. It is chosen per run with `--dialect`
+(`SUMO_SOVD_DIALECT`; default `legacy` when the build includes it) and at
+build time by the cargo features `dialect-v1` / `dialect-legacy` (both by
+default; CI builds both together and each alone). There is **never a fallback
+from one to the other**: a failure on the chosen tree is the error. On `/v1`
+the node is discovered first — a server that presents a node is addressed
+under it, a flat server at its root — and a data read is an ISO `ReadValue`
+whose `data` is the value.
+
 ### Self-healing, not a resumable transcript
 The loop reconciles, so after any reboot or revert the orchestrator **re-observes
 and re-diffs** — it never replays a transcript and never has to *detect* "I was
-reverted," it reads reality and recomputes. The only durable state is **intent**
-(which channel, which campaign is in flight, am I inside a trial window), and even
-that defers to the rig as source of truth. *Re-observe beats remember.*
+reverted," it reads reality and recomputes. **No intent is persisted**: no
+record of the channel, the campaign in flight or a trial window is kept
+anywhere — every run re-reads the unit, and an open trial is found on the
+unit itself (the pending-trial refusal above). *Re-observe beats remember.*
 
 ### Two drivers, one core
 The orchestration core is a shared library (`crates/orchestrator`) with thin
@@ -357,10 +492,13 @@ drivers:
 
 ### The self-update problem
 A reconciler running *on* a rig cannot cleanly update the guest it runs in (when
-that guest reboots into its trial slot, the reconciler dies with it). The dev
-answer is to (a) persist intent durably so the restarted reconciler resumes, and
-(b) rely on the host's existing per-component auto-rollback as the backstop, and
-(c) host the reconciler in the **least-churny** guest so the hard case is rare.
+that guest reboots into its trial slot, the reconciler dies with it). Not built
+(the onboard orchestrator is deferred, §9). The proposed answer is to (a)
+persist intent durably so the restarted reconciler resumes — nothing persists
+intent today — and (b) host the reconciler in the **least-churny** guest so
+the hard case is rare. There is no automatic rollback to lean on: a trial ends
+only by a verdict (`update-behaviour.md`, rule 6), so a reconciler that dies
+inside its own trial leaves the unit in trial until something gives one.
 
 ---
 
@@ -369,8 +507,10 @@ answer is to (a) persist intent durably so the restarted reconciler resumes, and
 ### Authorities — where each half lives
 | Authority | Private half | Public half | Signs |
 |---|---|---|---|
-| **key-authority** | Tower 1's HSM | provisioned into rig HSM | identity / keystore envelopes |
-| **sw-authority** | **Tower 2's** HSM | **registered with T1**, provisioned into rig HSM | per-device L1/L2 campaign manifests |
+| **key-authority** | Tower 1 key file | provisioned into rig HSM | nothing yet (the keystore envelope is factory-key signed, §3) |
+| **identity** | Tower 1 key file | served as `/admin/ca/cert`; pinned by peers | device leaf certificates |
+| **delegation** | Tower 1 key file | provisioned into rig HSM | delegated grants (workshop minter leaf) |
+| **sw-authority** | **Tower 2's** key file | **passed to T1 per keystore request**, provisioned into rig HSM | per-device L1/L2 campaign manifests, disable manifests |
 
 The rule the whole design hangs on: **T1 holds the sw-authority's public key,
 never its private half.** T1 signs key material that *names* the software trust
@@ -420,8 +560,9 @@ and deferred.
 
 - **Language:** Rust across the board (reuses the stack's SUIT/COSE/SOVD tooling).
 - **Deployment:** three rungs. Dev loop: root `docker-compose.yml` brings up the
-  backing services (Postgres, MinIO) and `start.sh` runs both towers as host
-  processes (rebuild with cargo, no image rebuild). Packaging: the repo
+  backing services (Postgres, plus MinIO, which no tower uses today) and
+  `start.sh` runs both towers as host processes (rebuild with cargo, no image
+  rebuild). Packaging: the repo
   `Dockerfile` builds one runtime image carrying both binaries. The composed
   pull-and-run stack (towers + the workshop minter + per-tower Postgres + MinIO)
   lives in a separate internal integration repo that submodules this one — see
@@ -431,11 +572,14 @@ and deferred.
   use separate databases** (independent migration sets under each tower crate)
   so a Tower 2 compromise cannot read Tower 1's identity data — the
   crown-jewel/software split enforced at the DB boundary. No per-rig state (§4.4).
-- **Object store — blobs.** Ciphertext blobs, content-addressed by outer hash.
-  MinIO locally, S3 in a hosted deployment. Never in Postgres.
-- **Key material — on-disk key files, never in Postgres.** Key-authority (T1,
-  `SUMO_CA_KEY`) and sw-authority (T2, `SUMO_HUB_SIGNING_KEY`) are
-  auto-generated on first run at env-configured paths. Moving them behind an
+- **Blob store — blobs.** Ciphertext blobs, content-addressed by outer hash,
+  in a **filesystem** blob store (`SUMO_HUB_BLOB_DIR`, default `data/blobs`).
+  An S3 backend is a later implementation of the same seam; MinIO, which
+  `docker-compose.yml` still starts, is not used. Never in Postgres.
+- **Key material — on-disk key files, never in Postgres.** The three T1 CAs
+  (`SUMO_CA_KEY`, `SUMO_IDENTITY_KEY`, `SUMO_DELEGATION_KEY`, each with its
+  `…_CERT`) and sw-authority (T2, `SUMO_HUB_SIGNING_KEY`) are auto-generated on
+  first run at env-configured paths. Moving them behind an
   HSM-provider abstraction is a deferred backend swap, not a format change.
 
 ### Dependency hygiene (this is a public repo)
@@ -452,11 +596,15 @@ as a public crate or integrated at the wire. Track those decisions here.
 ```
 sumo-provision/
 ├── architecture.md          ← this document (keep current)
+├── update-behaviour.md       ← what the parts do together in an update
 ├── README.md
-├── docker-compose.yml        ← local backing services: Postgres + MinIO
+├── docker-compose.yml        ← local backing services: Postgres (+ MinIO, unused)
 ├── Dockerfile                ← one runtime image, both tower binaries
 ├── start.sh                  ← dev loop: towers as host processes
 ├── Cargo.toml                ← workspace
+├── scripts/                  ← check-neutral-names.sh + its allow-list
+├── .github/workflows/        ← ci.yml (clippy + tests per dialect build),
+│                                fmt.yml (rustfmt + neutral-names check)
 └── crates/
     ├── wire/                 ← shared types: vehicle model (Entity/Part/Tree),
     │                            diff, flash_plan, hash pair, releases
@@ -487,7 +635,10 @@ names.
 - **JWT bearer** authorizes every SOVD write (workshop minter); UDS unlock is
   transparent and device-side — never an orchestrator step.
 - The **no-mix guard**: rollbackable and irreversible components never share
-  a campaign.
+  a campaign step.
+- **One SOVD dialect per run** (`/v1` or legacy), never a fallback from one to
+  the other (§5).
+- **No persisted intent**: every run re-reads the unit (§5).
 
 ### Deferred
 - A `kid` on signatures/trust anchors + key **rotation** (today the trust
@@ -499,6 +650,9 @@ names.
   a SOVD `update` operation).
 - Multi-tenant / multi-fleet isolation.
 - Shareable **named personal channels** (override is overlay-only for now).
+- **Persisted intent** (which channel, which campaign is in flight, whether a
+  trial window is open) so a reconciler that restarts mid-campaign can resume —
+  needed only by the onboard orchestrator (§5, the self-update problem).
 
 ### Open questions
 1. CI importer shape (job-token publish + channel advance).
@@ -515,25 +669,36 @@ names.
    AES-128-GCM via `sumo-offboard`) + content-addressed `GET /blobs/{outer}`;
    blob store + Postgres index, CEK never in the blob store.
 2. **Releases + channel targets** — L2 `component-releases`, L1
-   `vehicle-releases`, `(channel, device, architecture)` targets;
+   `vehicle-releases` (with disabled members), `(channel, device,
+   architecture)` targets and pinned vehicle-release targets (`tree_hash`);
    `GET /channel-targets/tree` for previews.
 3. **Per-device signing** — sw-authority ES256 key; `POST /channel-targets/l1`
    returns the delta L1 campaign signed per device (CEK re-wrapped via ECDH, no
    re-encryption); `POST /admin/envelope` + `GET /admin/signer/pubkey`.
 4. **The campaign loop** — `orchestrator::campaign_execute` (§5): observe over
    SOVD → signed L1 → fan out L2s → shared flash-engine lifecycle
-   (stage → reset → health-gate → commit/rollback), no-mix guard, manifest-only
+   (stage → reset → health-gate → commit/rollback), singleshot steps first and
+   the banked group as one step, `--no-commit`, no-mix guard, manifest-only
    push for unchanged components, boot-aware JWT re-mint. Verdict commands
    (`rig reset/commit/rollback[/‑trials]`) wired. Validated end-to-end on a rig
    via the embedding workshop driver.
 5. **Operator previews** — `rig state / diff [--plan] / apply / flash` (dry by
    default): client-side `wire::diff`/`flash_plan` as the read-only view of what
    the tower-side dispatch will decide.
-6. **T1 enrollment** — roster (`POST /admin/devices`), keystore minting
-   (`/admin/devices/{id}/enroll`, CA cert + trust bundle endpoints), relayed
-   install (`rig install-keystore`), per-key device certs.
+6. **T1 enrollment** — roster (`POST /admin/devices`), per-slot enrollment
+   (`/admin/devices/{id}/enroll?key_id=`), keystore minting
+   (`/admin/devices/{id}/keystore`), three CAs, CA cert + trust bundle
+   endpoints, workshop delegate certs, relayed install (`rig install-keystore`,
+   activated by a restart the engine follows to the new base), per-key device
+   certs.
 7. **Auth** — JWT bearer on every SOVD write; minted on demand from the
    workshop minter (`client::MinterClient`) or passed with `--token`.
+8. **SOVD dialects** — `/v1` (ISO 17978-3, node discovery) and the legacy
+   tree, chosen with `--dialect` and built by cargo features; on `/v1` the
+   verdict is the node's (§5).
+9. **Rename and disable** — a release-name difference over equal content is
+   drift for a component that states `rename_in_place` (manifest-only push);
+   disabled members get a signed disable manifest; `assess_tree` (§4.6).
 
 ### Next
 - CI importer (job-token publish + channel advance).

@@ -6,6 +6,7 @@ Rust lab-rig provisioning/update control plane with passive identity/software to
 
 - `README.md` — dev/test scope, setup, local run, tower commands.
 - `architecture.md` — living source of truth for towers, wire contracts, crypto and roadmap.
+- `update-behaviour.md` — how an update is supposed to work, release to verdict; the reference to check code and tests against.
 - `Cargo.toml` — workspace members.
 - `crates/identity-tower/` — Tower 1 identity/key authority.
 - `crates/software-tower/` — Tower 2 content/channel/signing service.
