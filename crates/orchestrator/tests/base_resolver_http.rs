@@ -1,7 +1,7 @@
 //! A device that moves base across a node restart (http while unprovisioned,
 //! https once the restart applied provisioning), played by two in-process fakes
 //! on 127.0.0.1: A goes away on the restart, B answers with the rotated node boot.
-//! The fakes serve the legacy tree.
+//! The fakes serve the legacy tree, or `/v1` in the node form.
 #![cfg(feature = "dialect-legacy")]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axum::{
     extract::{Path, Request, State},
-    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    http::{
+        header::{AUTHORIZATION, LOCATION},
+        HeaderMap, StatusCode,
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -37,6 +40,8 @@ struct Device {
     goes_away: bool,
     /// Every request this base received, as `METHOD path`.
     seen: Arc<Mutex<Vec<String>>>,
+    /// The requests in `seen` that carried an `Authorization` header.
+    authorized: Arc<Mutex<Vec<String>>>,
     /// The `/updates` phase the last lifecycle verb reached.
     phase: Arc<Mutex<&'static str>>,
     /// The bearer the node restart demands (`None` = unauthenticated). Models
@@ -46,6 +51,9 @@ struct Device {
     restart_bearer: Option<&'static str>,
     /// The status the node restart answers a missing or wrong bearer with.
     restart_refusal: StatusCode,
+    /// The hsm's path and the node-level prefix of the tree served.
+    hsm: &'static str,
+    node_level: &'static str,
 }
 
 impl Device {
@@ -57,9 +65,22 @@ impl Device {
             restarted: Arc::new(AtomicBool::new(false)),
             goes_away: true,
             seen: Arc::new(Mutex::new(Vec::new())),
+            authorized: Arc::new(Mutex::new(Vec::new())),
             phase: Arc::new(Mutex::new("prepare")),
             restart_bearer: None,
             restart_refusal: StatusCode::UNAUTHORIZED,
+            hsm: "/vehicle/v1/components/hsm",
+            node_level: "/vehicle/v1",
+        }
+    }
+
+    /// The same device serving `/v1` in the node form, as node `node`.
+    #[cfg(feature = "dialect-v1")]
+    fn on_v1(self) -> Self {
+        Self {
+            hsm: "/v1/components/node/subcomponents/hsm",
+            node_level: "/v1/components/node",
+            ..self
         }
     }
 
@@ -68,6 +89,7 @@ impl Device {
         Self {
             goes_away: false,
             seen: Arc::new(Mutex::new(Vec::new())),
+            authorized: Arc::new(Mutex::new(Vec::new())),
             ..self.clone()
         }
     }
@@ -79,15 +101,20 @@ async fn record_or_drop(State(d): State<Device>, req: Request, next: Next) -> Re
         // reply — a connect-level failure to the client, as a dead base gives.
         panic!("simulated base gone after the node restart: connection dropped");
     }
-    d.seen
-        .lock()
-        .unwrap()
-        .push(format!("{} {}", req.method(), req.uri().path()));
+    let line = format!("{} {}", req.method(), req.uri().path());
+    if req.headers().contains_key(AUTHORIZATION) {
+        d.authorized.lock().unwrap().push(line.clone());
+    }
+    d.seen.lock().unwrap().push(line);
     next.run(req).await
 }
 
 async fn components() -> Json<Value> {
     Json(json!({"items": [{"id": "hsm", "name": "HSM", "type": "hsm"}]}))
+}
+
+async fn node_listing() -> Json<Value> {
+    Json(json!({"items": [{"id": "node", "name": "node", "type": "node"}]}))
 }
 
 async fn update_mode(State(d): State<Device>) -> Json<Value> {
@@ -98,8 +125,8 @@ async fn update_mode(State(d): State<Device>) -> Json<Value> {
     Json(json!({"did": null, "value": mode}))
 }
 
-async fn open_update() -> (StatusCode, Json<Value>) {
-    let base = "/vehicle/v1/components/hsm/updates/u1";
+async fn open_update(State(d): State<Device>) -> (StatusCode, Json<Value>) {
+    let base = format!("{}/updates/u1", d.hsm);
     (
         StatusCode::CREATED,
         Json(json!({
@@ -111,13 +138,27 @@ async fn open_update() -> (StatusCode, Json<Value>) {
     )
 }
 
-async fn upload_part(Path((id, part)): Path<(String, String)>) -> Json<Value> {
+async fn upload_part(
+    State(d): State<Device>,
+    Path((id, part)): Path<(String, String)>,
+) -> Json<Value> {
     Json(json!({
         "part_id": part,
         "size": 0,
         "sha256": "",
-        "href": format!("/vehicle/v1/components/hsm/updates/{id}/bulk-data/{part}"),
+        "href": format!("{}/updates/{id}/bulk-data/{part}", d.hsm),
     }))
+}
+
+/// `/v1`: a part is created by a POST on the update's bulk-data collection.
+async fn create_part(State(d): State<Device>, Path(id): Path<String>) -> Response {
+    let href = format!("{}/updates/{id}/bulk-data/manifest", d.hsm);
+    (
+        StatusCode::CREATED,
+        [(LOCATION, href)],
+        Json(json!({"id": "manifest"})),
+    )
+        .into_response()
 }
 
 async fn prepare(State(d): State<Device>) -> StatusCode {
@@ -188,14 +229,19 @@ async fn ecu_id() -> &'static str {
 }
 
 async fn serve(d: Device) -> TestServer {
-    let hsm = "/vehicle/v1/components/hsm";
+    let (hsm, node) = (d.hsm, d.node_level);
+    let listing = hsm.trim_end_matches("/hsm");
     let router = Router::new()
-        .route("/vehicle/v1/components", get(components))
+        .route(listing, get(components))
         .route(&format!("{hsm}/data/x-ota-update-mode"), get(update_mode))
         .route(&format!("{hsm}/updates"), post(open_update))
         .route(
             &format!("{hsm}/updates/{{id}}/bulk-data/{{part}}"),
             put(upload_part),
+        )
+        .route(
+            &format!("{hsm}/updates/{{id}}/bulk-data"),
+            post(create_part),
         )
         .route(&format!("{hsm}/updates/{{id}}/prepare"), put(prepare))
         .route(&format!("{hsm}/updates/{{id}}/execute"), put(execute))
@@ -203,8 +249,15 @@ async fn serve(d: Device) -> TestServer {
         .route(&format!("{hsm}/status"), get(component_status))
         .route(&format!("{hsm}/status/restart"), put(component_restart))
         .route(&format!("{hsm}/x-ecu-id"), get(ecu_id))
-        .route("/vehicle/v1/status/restart", put(node_restart))
-        .route("/vehicle/v1/status/x-boot-id", get(boot_id))
+        .route(&format!("{node}/status/restart"), put(node_restart))
+        .route(&format!("{node}/status/x-boot-id"), get(boot_id));
+    // `/v1` node discovery: the node is the one top-level component.
+    let router = if listing == "/vehicle/v1/components" {
+        router
+    } else {
+        router.route("/v1/components", get(node_listing))
+    };
+    let router = router
         .layer(middleware::from_fn_with_state(d.clone(), record_or_drop))
         .with_state(d);
     TestServer::start(router).await.expect("SOVD test server")
@@ -555,6 +608,117 @@ async fn keystore_local_restart_on_plain_http_falls_back_to_the_token_when_refus
     );
     assert_eq!(result.base_url, a.base_url());
     assert_eq!(result.components[0].state, "Committed");
+}
+
+/// A keystore activation on `/v1` against `dev` over plain HTTP, its activation
+/// token minted on demand by a counting minter: the result and the mint count.
+#[cfg(feature = "dialect-v1")]
+async fn activate_on_v1_over_plain_http(
+    dev: &Device,
+) -> (
+    Result<orchestrator::FlashResult, orchestrator::Error>,
+    u32,
+    TestServer,
+) {
+    let (minter, mints) = counting_minter().await;
+    let a = serve(dev.clone()).await;
+    let b = serve(dev.other_base()).await;
+    let resolver = Arc::new(MovesOnRestart::new(dev, &a, &b));
+    let activation = RigToken::minting(
+        minter.base_url(),
+        "op",
+        a.base_url(),
+        None,
+        Dialect::V1,
+        false,
+        None,
+    )
+    .with_base_resolver(resolver.clone());
+
+    let result = flash_keystore_activated(
+        &a.base_url(),
+        b"opaque keystore suit".to_vec(),
+        dummy_trust_anchor(),
+        RigToken::fixed(String::new()),
+        activation,
+        Dialect::V1,
+        false,
+        None,
+        resolver,
+    )
+    .await;
+    (result, mints.load(Ordering::SeqCst), b)
+}
+
+/// The node restarts `dev` received on `/v1`, and how many carried a bearer.
+#[cfg(feature = "dialect-v1")]
+fn v1_node_restarts(dev: &Device) -> (usize, usize) {
+    let restart = "PUT /v1/components/node/status/restart";
+    let count = |seen: &Mutex<Vec<String>>| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.as_str() == restart)
+            .count()
+    };
+    (count(&dev.seen), count(&dev.authorized))
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_keystore_activation_on_plain_http_mints_and_sends_no_token() {
+    let dev = Device::new(Some("requires_ecu_reset")).on_v1();
+
+    let (result, mints, b) = activate_on_v1_over_plain_http(&dev).await;
+    let result = result.expect("activated by a tokenless restart");
+
+    assert_eq!(mints, 0, "no activation token minted");
+    assert_eq!(
+        dev.restarts.load(Ordering::SeqCst),
+        1,
+        "exactly one node restart"
+    );
+    assert_eq!(v1_node_restarts(&dev), (1, 0), "one tokenless node restart");
+    assert_eq!(result.base_url, b.base_url());
+    assert_eq!(result.components[0].state, "Committed");
+}
+
+/// On `/v1` a device refusing the tokenless node restart with `refusal` fails
+/// the activation: no token is minted, no restart is sent with one.
+#[cfg(feature = "dialect-v1")]
+async fn v1_refused_tokenless_restart_is_an_error(refusal: StatusCode) {
+    let dev = Device {
+        restart_bearer: Some("tok-boot-1"),
+        restart_refusal: refusal,
+        ..Device::new(Some("requires_ecu_reset")).on_v1()
+    };
+
+    let (result, mints, _b) = activate_on_v1_over_plain_http(&dev).await;
+    let msg = result
+        .expect_err("a refused tokenless restart is not retried with the token")
+        .to_string();
+
+    assert!(msg.contains("without a token on plain HTTP"), "{msg}");
+    assert!(msg.contains("bearer token"), "the device's refusal: {msg}");
+    assert_eq!(mints, 0, "no activation token minted");
+    assert_eq!(dev.restarts.load(Ordering::SeqCst), 0, "restart refused");
+    assert_eq!(
+        v1_node_restarts(&dev),
+        (1, 0),
+        "one tokenless node restart, none with a token"
+    );
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_keystore_activation_on_plain_http_refused_with_403_is_an_error() {
+    v1_refused_tokenless_restart_is_an_error(StatusCode::FORBIDDEN).await;
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_keystore_activation_on_plain_http_refused_with_401_is_an_error() {
+    v1_refused_tokenless_restart_is_an_error(StatusCode::UNAUTHORIZED).await;
 }
 
 #[tokio::test]

@@ -83,6 +83,12 @@ pub enum Error {
     L1NeedsSelector { channel: String },
     #[error("encoding the vehicle state for the L1 request: {0}")]
     StateEncode(String),
+    #[cfg(feature = "dialect-v1")]
+    #[error(
+        "the device refused the restart without a token on plain HTTP ({0}); on /v1 no token is \
+         sent over plain HTTP"
+    )]
+    TokenlessRestartRefused(EngineError),
 }
 
 /// The node's update-transaction state, read from the device's
@@ -1821,9 +1827,10 @@ pub async fn flash_keystore_with_resolver(
 /// device only when first asked, i.e. after the install).
 ///
 /// No token is sent or minted while the device base is plain HTTP: the
-/// restart goes out tokenless there, and `activation_token` is used over plain
-/// HTTP only when the device refuses that restart with 401/403 (a device that
-/// still demands a bearer before it serves https).
+/// restart goes out tokenless there. On the legacy tree `activation_token` is
+/// used over plain HTTP only when the device refuses that restart with 401/403
+/// (a device that still demands a bearer before it serves https); on `/v1` that
+/// refusal is the error, and no token is ever sent over plain HTTP.
 #[allow(clippy::too_many_arguments)]
 pub async fn flash_keystore_activated(
     rig_url: &str,
@@ -1854,9 +1861,11 @@ pub async fn flash_keystore_activated(
 /// staged `ecus` with a second engine on `activation_token` — same base, resolver
 /// and TLS settings. `reset_all` needs nothing from the staging engine but `ecus`.
 /// On a plain `http://` base the activation engine runs on [`NoAuth`] instead,
-/// so no token is sent or minted; only when the device refuses that tokenless
-/// restart with 401/403 does the activation rerun on `activation_token` over
-/// plain HTTP, for devices that still demand one.
+/// so no token is sent or minted. When the device refuses that tokenless
+/// restart with 401/403, the legacy tree reruns the activation on
+/// `activation_token` over plain HTTP, for devices that still demand one; on
+/// `/v1` the refusal is `Error::TokenlessRestartRefused` and no token is
+/// minted or sent.
 #[allow(clippy::too_many_arguments)]
 async fn flash_keystore_with_tokens(
     rig_url: &str,
@@ -1915,12 +1924,17 @@ async fn flash_keystore_with_tokens(
                     base_url: tokenless.server_url(),
                 })
             }
-            Err(e) if is_restart_refused_for_authorization(&e) => tracing::warn!(
-                base = %base,
-                error = %e,
-                "device refused a tokenless restart on plain HTTP (older device) — \
-                 sending the activation token over plain HTTP"
-            ),
+            Err(e) if is_restart_refused_for_authorization(&e) => match dialect {
+                #[cfg(feature = "dialect-legacy")]
+                Dialect::Legacy => tracing::warn!(
+                    base = %base,
+                    error = %e,
+                    "device refused a tokenless restart on plain HTTP (older device) — \
+                     sending the activation token over plain HTTP"
+                ),
+                #[cfg(feature = "dialect-v1")]
+                Dialect::V1 => return Err(Error::TokenlessRestartRefused(e)),
+            },
             Err(e) => return Err(e.into()),
         }
     }
