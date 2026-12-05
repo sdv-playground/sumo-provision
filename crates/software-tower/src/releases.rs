@@ -772,16 +772,17 @@ pub async fn channel_target_l1(
 /// orchestrator's `component_unchanged` push-diff: the tower's `content` and the
 /// vehicle's reported `content` are the same currency (32-byte plaintext SHA-256).
 ///
+/// Equal content with a different release name is NOT agreed ([`wire::needs_rename`]):
+/// the component is included and converged by a manifest-only push. A report
+/// without `installed_label` never needs a rename.
+///
 /// Called only for entities that have parts (see [`partition_l1_components`]), so
 /// the `all` is never vacuously true here.
 fn entity_agreed(reported: &Tree, path: &str, resolved: &Entity) -> bool {
     let Some(rep) = reported.entities.get(path) else {
         return false;
     };
-    resolved
-        .parts
-        .iter()
-        .all(|p| rep.parts.iter().any(|rp| rp.content == p.content))
+    wire::holds_all_contents(&rep.parts, &resolved.parts) && !wire::needs_rename(resolved, rep)
 }
 
 fn target_label(channel: &Option<String>, vehicle_release_id: Option<i64>) -> String {
@@ -1057,6 +1058,7 @@ async fn resolve_members_to_tree(pool: &PgPool, vehicle_id: i64) -> sqlx::Result
         let mut entity = Entity {
             kind: row.get("entity_kind"),
             version: Some(row.get("version")),
+            installed_label: None,
             update_mode: None,
             parts: Vec::new(),
             disabled,
@@ -1179,6 +1181,7 @@ mod tests {
         Entity {
             kind: "vm".into(),
             version: None,
+            installed_label: None,
             update_mode: None,
             parts,
             disabled: false,
@@ -1271,6 +1274,49 @@ mod tests {
         assert!(disabled.is_empty(), "no members disabled in this tree");
         let skp: Vec<&str> = skipped.iter().map(|p| p.as_str()).collect();
         assert_eq!(skp, vec!["vm1", "vm2"], "every component skipped");
+    }
+
+    /// Equal content but a different release name on a unit that takes a
+    /// rename ⇒ included
+    /// (manifest-only rename push); an equal name, or a report without
+    /// `installed_label`, is still skipped as agreed. Ids remapped throughout.
+    #[test]
+    fn partition_includes_renamed_skips_equal_label_and_unlabelled() {
+        let renamable = || wire::UpdateMode {
+            mode: "banked".into(),
+            supports_rollback: true,
+            dual_bank: true,
+            reset_kind: String::new(),
+            rename_in_place: true,
+        };
+        let labelled = |label: &str| {
+            let mut e = wentity(vec![wpart("kernel", b"K")]);
+            e.version = Some(label.into());
+            e
+        };
+        let tree = wtree(vec![
+            ("vm1", labelled("2.0")),
+            ("vm2", labelled("2.0")),
+            ("vm3", labelled("2.0")),
+        ]);
+        let shows = |label: Option<&str>| {
+            let mut e = wentity(vec![wpart("boot.img", b"K")]);
+            e.installed_label = label.map(Into::into);
+            e.update_mode = Some(renamable());
+            e
+        };
+        let reported = wtree(vec![
+            ("vm1", shows(Some("1.0"))),
+            ("vm2", shows(Some("2.0"))),
+            ("vm3", shows(None)),
+        ]);
+
+        let (included, disabled, skipped) = partition_l1_components(&tree, Some(&reported));
+        let inc: Vec<&str> = included.iter().map(|(p, _)| p.as_str()).collect();
+        let skp: Vec<&str> = skipped.iter().map(|p| p.as_str()).collect();
+        assert_eq!(inc, vec!["vm1"], "the renamed component is built");
+        assert_eq!(skp, vec!["vm2", "vm3"]);
+        assert!(disabled.is_empty());
     }
 
     #[test]

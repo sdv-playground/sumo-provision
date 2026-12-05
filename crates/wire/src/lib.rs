@@ -243,6 +243,10 @@ pub struct UpdateMode {
     /// `"local"`, `"requires_ecu_reset"`, or `"none"`.
     #[serde(default)]
     pub reset_kind: String,
+    /// The unit stages an update that changes only the identity of what the
+    /// active bank holds in place, owing no restart. Absent = `false`.
+    #[serde(default)]
+    pub rename_in_place: bool,
 }
 
 /// A node in the vehicle tree and the [`Part`]s installed on it. The tree's
@@ -252,9 +256,17 @@ pub struct Entity {
     /// Open kind, e.g. `"vehicle"`, `"vm"`, `"sovd-server"`, `"container"`.
     #[serde(default)]
     pub kind: String,
-    /// Human-readable version label — display only; the [`diff`] ignores it.
+    /// Human-readable version label — display only; the [`diff`] ignores it. On
+    /// a desired (release) entity it is the release label; a difference is drift
+    /// only through [`installed_label`](Self::installed_label), for a component
+    /// that takes a rename ([`needs_rename`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The version string the unit's installed manifest shows, verbatim. Set only
+    /// on an observed entity (and only when the unit serves one); never on a
+    /// desired entity. Compared to the desired release label by [`needs_rename`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_label: Option<String>,
     /// The component's update capability, if the device reports it (`None` on
     /// devices that don't yet serve `x-ota-update-mode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,12 +323,19 @@ pub struct TreeDiff {
     pub entities_removed: Vec<String>,
     /// Part-level changes (added / changed / removed).
     pub parts: Vec<PartChange>,
+    /// Entities whose parts show no change but whose release name differs
+    /// ([`needs_rename`]) — converged by a manifest-only push.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed: Vec<String>,
 }
 
 impl TreeDiff {
     /// True when observed already matches desired — nothing to flash.
     pub fn is_empty(&self) -> bool {
-        self.entities_added.is_empty() && self.entities_removed.is_empty() && self.parts.is_empty()
+        self.entities_added.is_empty()
+            && self.entities_removed.is_empty()
+            && self.parts.is_empty()
+            && self.renamed.is_empty()
     }
 }
 
@@ -371,6 +390,9 @@ pub fn assess_tree(observed: &Tree, desired: &Tree) -> ConvergenceAssessment {
             actionable.insert(part.entity.clone());
         }
     }
+    for id in &delta.renamed {
+        actionable.insert(id.clone());
+    }
     for (id, want) in &desired.entities {
         let admin = observed.entities.get(id).and_then(|e| e.admin_disabled);
         if (want.disabled && admin == Some(false)) || (!want.disabled && admin == Some(true)) {
@@ -401,7 +423,8 @@ pub fn assess_tree(observed: &Tree, desired: &Tree) -> ConvergenceAssessment {
 
 /// Diff `observed` against `desired`: the changes that would bring `observed`
 /// up to `desired`. Pure and schema-agnostic — entities compared by path, parts
-/// by `(id, content hash)`.
+/// by `(id, content hash)`. An entity with no part change whose release name
+/// differs ([`needs_rename`]) is listed in [`TreeDiff::renamed`].
 pub fn diff(observed: &Tree, desired: &Tree) -> TreeDiff {
     let mut out = TreeDiff::default();
     let empty = Entity::default();
@@ -412,7 +435,11 @@ pub fn diff(observed: &Tree, desired: &Tree) -> TreeDiff {
             out.entities_added.push(path.clone());
         }
         let obs = observed.entities.get(path).unwrap_or(&empty);
+        let before = out.parts.len();
         diff_parts(path, &obs.parts, &des.parts, &mut out.parts);
+        if out.parts.len() == before && needs_rename(des, obs) {
+            out.renamed.push(path.clone());
+        }
     }
     // Observed entities not desired: structural remove + all parts removed.
     for (path, obs) in &observed.entities {
@@ -422,6 +449,48 @@ pub fn diff(observed: &Tree, desired: &Tree) -> TreeDiff {
         }
     }
     out
+}
+
+/// Whether `observed` holds every `desired` part's content. Matched by digest,
+/// never by part id: a unit reports its parts under its own bank file names (a
+/// layout remap of the part id), so equal digest ⇔ equal content.
+pub fn holds_all_contents(observed: &[Part], desired: &[Part]) -> bool {
+    desired
+        .iter()
+        .all(|d| observed.iter().any(|o| o.content == d.content))
+}
+
+/// Whether a component that holds exactly the target's content still needs a
+/// manifest-only push because the release name it shows differs from the
+/// target's. True iff all of:
+///
+/// - `desired` is not disabled and has parts;
+/// - `observed` holds the same contents: every desired digest is among the
+///   observed digests and the part counts are equal ([`holds_all_contents`]);
+/// - `desired.version` (the release label) is set and not blank;
+/// - `observed.installed_label` is set and differs from it (plain string
+///   equality, no parsing or normalisation);
+/// - `observed` states [`UpdateMode::rename_in_place`].
+///
+/// Only a unit that says what it shows can be renamed; a blank target label
+/// makes the unit show its own fallback, which can never be equal; a rename is
+/// sent only to a component that states it takes one, so any other unit
+/// behaves exactly as before.
+pub fn needs_rename(desired: &Entity, observed: &Entity) -> bool {
+    let takes_rename = observed
+        .update_mode
+        .as_ref()
+        .is_some_and(|m| m.rename_in_place);
+    let label = desired.version.as_deref().filter(|v| !v.trim().is_empty());
+    !desired.disabled
+        && takes_rename
+        && !desired.parts.is_empty()
+        && desired.parts.len() == observed.parts.len()
+        && holds_all_contents(&observed.parts, &desired.parts)
+        && matches!(
+            (label, observed.installed_label.as_deref()),
+            (Some(want), Some(shown)) if want != shown
+        )
 }
 
 fn diff_parts(entity: &str, observed: &[Part], desired: &[Part], out: &mut Vec<PartChange>) {
@@ -587,6 +656,7 @@ mod model_tests {
         Entity {
             kind: kind.into(),
             version: None,
+            installed_label: None,
             update_mode: None,
             parts,
             disabled: false,
@@ -734,6 +804,121 @@ mod model_tests {
         assert_eq!(plan.parts[0].plan, PartPlan::Ship);
         assert_eq!(plan.ships().count(), 1);
         assert_eq!(plan.reused().count(), 0);
+    }
+
+    fn renamable() -> UpdateMode {
+        UpdateMode {
+            mode: "banked".into(),
+            supports_rollback: true,
+            dual_bank: true,
+            reset_kind: "requires_ecu_reset".into(),
+            rename_in_place: true,
+        }
+    }
+
+    /// A desired vm1 labelled `2.0` and an observed vm1 that takes a rename, with
+    /// the same content, showing `1.0` — the case each negative test perturbs.
+    fn rename_pair() -> (Entity, Entity) {
+        let mut desired = entity("vm", vec![part("file", "kernel", b"k")]);
+        desired.version = Some("2.0".into());
+        let mut observed = entity("vm", vec![part("file", "kernel", b"k")]);
+        observed.installed_label = Some("1.0".into());
+        observed.update_mode = Some(renamable());
+        (desired, observed)
+    }
+
+    #[test]
+    fn rename_detected_in_diff_and_assessment() {
+        let (desired, observed) = rename_pair();
+        assert!(needs_rename(&desired, &observed));
+        let (obs, des) = (tree(vec![("vm1", observed)]), tree(vec![("vm1", desired)]));
+        let d = diff(&obs, &des);
+        assert!(d.parts.is_empty());
+        assert_eq!(d.renamed, vec!["vm1"]);
+        assert!(!d.is_empty());
+        let a = assess_tree(&obs, &des);
+        assert_eq!(a.outcome, AssessmentOutcome::Actionable);
+        assert_eq!(a.components, vec!["vm1"]);
+    }
+
+    #[test]
+    fn rename_needs_every_condition() {
+        type Perturb = fn(&mut Entity, &mut Entity);
+        let cases: Vec<(&str, Perturb)> = vec![
+            ("label equal", |_, o| o.installed_label = Some("2.0".into())),
+            ("target label none", |d, _| d.version = None),
+            ("target label blank", |d, _| d.version = Some("  ".into())),
+            ("observed label none", |_, o| o.installed_label = None),
+            ("part differs", |_, o| {
+                o.parts = vec![part("file", "kernel", b"x")]
+            }),
+            ("extra observed part", |_, o| {
+                o.parts.push(part("file", "extra", b"e"))
+            }),
+            ("mode absent", |_, o| o.update_mode = None),
+            ("banked, rename_in_place false", |_, o| {
+                o.update_mode.as_mut().unwrap().rename_in_place = false
+            }),
+            ("banked, rename_in_place absent", |_, o| {
+                o.update_mode = serde_json::from_str(
+                    r#"{"update_mode":"banked","supports_rollback":true,"dual_bank":true}"#,
+                )
+                .unwrap()
+            }),
+            ("desired disabled", |d, _| d.disabled = true),
+        ];
+        for (name, perturb) in cases {
+            let (mut desired, mut observed) = rename_pair();
+            perturb(&mut desired, &mut observed);
+            assert!(!needs_rename(&desired, &observed), "{name}");
+            let d = diff(
+                &tree(vec![("vm1", observed)]),
+                &tree(vec![("vm1", desired)]),
+            );
+            assert!(d.renamed.is_empty(), "{name}");
+        }
+        // A differing part is reported as a part change, not a rename.
+        let (desired, mut observed) = rename_pair();
+        observed.parts = vec![part("file", "kernel", b"x")];
+        let d = diff(
+            &tree(vec![("vm1", observed)]),
+            &tree(vec![("vm1", desired)]),
+        );
+        assert_eq!(d.parts.len(), 1);
+        assert_eq!(d.parts[0].change, Change::Changed);
+    }
+
+    #[test]
+    fn update_mode_without_rename_in_place_is_false() {
+        let m: UpdateMode = serde_json::from_str(
+            r#"{"update_mode":"banked","supports_rollback":true,"dual_bank":true,"reset_kind":"local"}"#,
+        )
+        .unwrap();
+        assert!(!m.rename_in_place);
+        assert!(m.dual_bank);
+    }
+
+    #[test]
+    fn remapped_ids_stay_part_changes_while_rename_holds() {
+        // Same digests under the unit's bank file name: the diff reports part
+        // changes as before, but the digest rule still calls it a rename.
+        let (desired, mut observed) = rename_pair();
+        observed.parts = vec![part("file", "boot.img", b"k")];
+        assert!(needs_rename(&desired, &observed));
+        let d = diff(
+            &tree(vec![("vm1", observed)]),
+            &tree(vec![("vm1", desired)]),
+        );
+        assert!(d.renamed.is_empty());
+        assert_eq!(d.parts.len(), 2);
+    }
+
+    #[test]
+    fn tree_diff_without_renamed_deserialises_and_serialises_as_before() {
+        let json = r#"{"entities_added":[],"entities_removed":[],"parts":[]}"#;
+        let d: TreeDiff = serde_json::from_str(json).unwrap();
+        assert!(d.renamed.is_empty() && d.is_empty());
+        assert_eq!(serde_json::to_string(&d).unwrap(), json);
     }
 
     #[test]

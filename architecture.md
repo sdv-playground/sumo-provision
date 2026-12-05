@@ -202,7 +202,10 @@ layers, outermost first:
 - **Tower-side skip:** `channel_target_l1` omits components whose plaintext
   digest already matches, so the signed L1 carries only what differs or is
   unknown; nothing differs → `204 No Content` and the orchestrator
-  short-circuits.
+  short-circuits. A component with matching digests that states
+  `rename_in_place` in its `x-ota-update-mode`, and whose installed manifest
+  shows a release name other than the target's label, is still included (`wire::needs_rename`): the rename is converged by the
+  manifest-only push below. Otherwise the version label stays display only.
 - **Orchestrator push-diff (fallback):** components the vehicle already holds
   are pushed **manifest-only** (an L2 with no payload bytes), matched by
   digest so bank remaps can't fool it.

@@ -771,7 +771,7 @@ async fn run_rig(
             if plan {
                 print_plan(&wire::flash_plan(&observed, &desired));
             } else {
-                print_diff(&wire::diff(&observed, &desired));
+                print_diff(&wire::diff(&observed, &desired), &observed, &desired);
             }
         }
         RigCmd::Apply { sel, hub_url, json } => {
@@ -889,8 +889,17 @@ async fn run_rig(
                 return Ok(());
             }
             let admin_only = shipping.is_empty();
+            let renamed: Vec<&str> = plan
+                .components
+                .iter()
+                .filter(|c| c.renamed_from.is_some())
+                .filter(|c| only.as_deref().is_none_or(|id| id == c.entity))
+                .map(|c| c.entity.as_str())
+                .collect();
+            let (drift_notice, drift_campaign) =
+                no_ship_drift_wording(&renamed, &plan.assessment.components);
             if admin_only {
-                println!("administrative-only or removal drift — signed campaign still required");
+                println!("{drift_notice}");
             }
             // Singleshot (irreversible) components each flash in their own
             // transaction; banked (reversible trial) ones flash together. Singleshot
@@ -899,10 +908,7 @@ async fn run_rig(
                 .into_iter()
                 .partition(|c| c.supports_rollback == Some(false));
             if admin_only {
-                println!(
-                    "Campaign — apply administrative/removal change(s) to {:?}",
-                    plan.assessment.components
-                );
+                println!("{drift_campaign}");
             } else {
                 print_campaign(&sel.channel, &auth.device_id, &singleshot, &banked);
             }
@@ -1121,7 +1127,7 @@ fn print_tree(tree: &wire::Tree) {
     }
 }
 
-fn print_diff(d: &wire::TreeDiff) {
+fn print_diff(d: &wire::TreeDiff, observed: &wire::Tree, desired: &wire::Tree) {
     if d.is_empty() {
         println!("up to date — nothing to flash");
         return;
@@ -1140,6 +1146,24 @@ fn print_diff(d: &wire::TreeDiff) {
         };
         println!("{sym} {}  {} [{}]", c.entity, c.part, c.kind);
     }
+    for e in &d.renamed {
+        println!("{}", rename_line(e, observed, desired));
+    }
+}
+
+/// One renamed entity: the release name the unit shows → the target's.
+fn rename_line(path: &str, observed: &wire::Tree, desired: &wire::Tree) -> String {
+    let shown = observed
+        .entities
+        .get(path)
+        .and_then(|e| e.installed_label.as_deref())
+        .unwrap_or_default();
+    let want = desired
+        .entities
+        .get(path)
+        .and_then(|e| e.version.as_deref())
+        .unwrap_or_default();
+    format!("{path}: release name {shown} → {want}")
 }
 
 fn print_plan(plan: &wire::FlashPlan) {
@@ -1172,18 +1196,7 @@ fn print_apply(plan: &orchestrator::ApplyPlan) {
         return;
     }
     for c in &plan.components {
-        let ver = c
-            .version
-            .as_deref()
-            .map(|v| format!(" {v}"))
-            .unwrap_or_default();
-        println!(
-            "{}{}  — ship {}, reuse {}",
-            c.entity,
-            ver,
-            c.ship.len(),
-            c.reuse
-        );
+        println!("{}", apply_line(c));
         for s in &c.ship {
             match &s.blob {
                 Some(b) => println!("  ↑ {:<14} {}  ({})", s.part, s.content, human_size(b.size)),
@@ -1206,6 +1219,27 @@ fn print_apply(plan: &orchestrator::ApplyPlan) {
         "flash (per component): SOVD open_update → upload manifest + parts → prepare → execute → commit"
     );
     println!("(read-only plan; `rig flash` assembles the signed envelopes)");
+}
+
+/// One component's apply summary, naming a release name change when there is one.
+fn apply_line(c: &orchestrator::ComponentApply) -> String {
+    let ver = c
+        .version
+        .as_deref()
+        .map(|v| format!(" {v}"))
+        .unwrap_or_default();
+    let rename = c
+        .renamed_from
+        .as_deref()
+        .map(|from| format!(", release name {from} →{ver}"))
+        .unwrap_or_default();
+    format!(
+        "{}{}  — ship {}, reuse {}{rename}",
+        c.entity,
+        ver,
+        c.ship.len(),
+        c.reuse
+    )
 }
 
 fn print_bundle(b: &orchestrator::FlashBundle) {
@@ -1260,6 +1294,30 @@ fn print_flash_result(r: &orchestrator::FlashResult, trial_hint: bool) {
         println!(
             "\nin trial — the rig rebooted into the staged bank. When healthy, finalize:\n  ./commit.sh   (or `rig rollback …` to revert)"
         );
+    }
+}
+
+/// The campaign wording when nothing ships: `(notice, campaign line)`. Names a
+/// release name change as such when renames are the only work, keeps the
+/// administrative/removal wording otherwise, and mentions both when both apply.
+fn no_ship_drift_wording(renamed: &[&str], components: &[String]) -> (String, String) {
+    let other = components.iter().any(|c| !renamed.contains(&c.as_str()));
+    match (renamed.is_empty(), other) {
+        (false, false) => (
+            "release name change only — signed manifest-only campaign still required".into(),
+            format!("Campaign — apply release name change(s) to {renamed:?}"),
+        ),
+        (false, true) => (
+            "administrative/removal drift and release name change(s) — signed campaign still required"
+                .into(),
+            format!(
+                "Campaign — apply administrative/removal and release name change(s) to {components:?}"
+            ),
+        ),
+        (true, _) => (
+            "administrative-only or removal drift — signed campaign still required".into(),
+            format!("Campaign — apply administrative/removal change(s) to {components:?}"),
+        ),
     }
 }
 
@@ -1370,5 +1428,71 @@ mod campaign_gate_tests {
             ..Default::default()
         };
         assert!(!campaign_has_work(&converged, None));
+    }
+
+    #[test]
+    fn no_ship_drift_wording_names_renames() {
+        let all = vec!["vm1".to_string(), "vm2".to_string()];
+        assert_eq!(
+            no_ship_drift_wording(&["vm1"], &all[..1]),
+            (
+                "release name change only — signed manifest-only campaign still required".into(),
+                "Campaign — apply release name change(s) to [\"vm1\"]".into()
+            )
+        );
+        assert_eq!(
+            no_ship_drift_wording(&["vm1"], &all),
+            (
+                "administrative/removal drift and release name change(s) — signed campaign still required"
+                    .into(),
+                "Campaign — apply administrative/removal and release name change(s) to [\"vm1\", \"vm2\"]"
+                    .into()
+            )
+        );
+        assert_eq!(
+            no_ship_drift_wording(&[], &all[1..]),
+            (
+                "administrative-only or removal drift — signed campaign still required".into(),
+                "Campaign — apply administrative/removal change(s) to [\"vm2\"]".into()
+            )
+        );
+    }
+
+    #[test]
+    fn rename_lines_name_both_release_names() {
+        let mut observed = wire::Tree::default();
+        observed.entities.insert(
+            "vm1".into(),
+            wire::Entity {
+                installed_label: Some("1.0".into()),
+                ..Default::default()
+            },
+        );
+        let mut desired = wire::Tree::default();
+        desired.entities.insert(
+            "vm1".into(),
+            wire::Entity {
+                version: Some("2.0".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            rename_line("vm1", &observed, &desired),
+            "vm1: release name 1.0 → 2.0"
+        );
+        let mut c = orchestrator::ComponentApply {
+            entity: "vm1".into(),
+            version: Some("2.0".into()),
+            ship: vec![],
+            reuse: 1,
+            supports_rollback: Some(true),
+            renamed_from: Some("1.0".into()),
+        };
+        assert_eq!(
+            apply_line(&c),
+            "vm1 2.0  — ship 0, reuse 1, release name 1.0 → 2.0"
+        );
+        c.renamed_from = None;
+        assert_eq!(apply_line(&c), "vm1 2.0  — ship 0, reuse 1");
     }
 }
