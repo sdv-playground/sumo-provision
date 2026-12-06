@@ -1,8 +1,8 @@
 //! Tower 1 — Identity & Key Authority (`sumo-ca`).
 //!
 //! Owns device identity and key material; blind to software. Serves the device
-//! identity roster (register + read). Keystore minting and the CSR enrollment
-//! flow land against the roadmap in `architecture.md`.
+//! identity roster, the CSR enrollment, keystore minting and the workshop
+//! delegate certificate (`architecture.md` §3).
 //!
 //! Uses its own database (default `sumo_ca`) so its migrations stay independent
 //! of Tower 2's — the two towers can share one Postgres server, different DBs.

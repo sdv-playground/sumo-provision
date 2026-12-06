@@ -266,8 +266,10 @@ pub fn mint_keystore(
 }
 
 /// The well-known factory bootstrap key (P-256 scalar=1, public = generator G).
-/// Verifies only the first keystore install; replaced by the key-authority
-/// anchor afterwards. Built from compile-time constants.
+/// A device accepts it only for the first keystore install, which provisions
+/// the `key-authority` anchor. Every envelope minted here is signed with it:
+/// nothing in this repo mints one for an already provisioned device. Built
+/// from compile-time constants.
 fn factory_signing_key() -> anyhow::Result<CoseKey> {
     let key = coset::CoseKeyBuilder::new_ec2_priv_key(
         iana::EllipticCurve::P_256,

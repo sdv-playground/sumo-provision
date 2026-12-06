@@ -17,8 +17,8 @@ use crate::ca::{Ca, LeafUsage};
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
-    /// Signs HSM key material (keystore envelopes); its public half is the
-    /// `key-authority` anchor provisioned into each device.
+    /// Its public half is the `key-authority` anchor provisioned into each
+    /// device; its private half signs nothing today.
     pub key_authority_ca: Arc<Ca>,
     /// Signs device TLS leaf certs — the identity root, a distinct CA whose root
     /// every node pins to verify a peer's leaf.

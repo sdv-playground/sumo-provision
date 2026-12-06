@@ -28,8 +28,9 @@ use x509_cert::spki::SubjectPublicKeyInfoOwned;
 use x509_cert::time::Validity;
 use x509_cert::Certificate;
 
-/// The key-authority root DN — signs HSM key material (keystore envelopes); its
-/// public half is the `key-authority` anchor provisioned into each device.
+/// The key-authority root DN. Its public half is the `key-authority` anchor
+/// provisioned into each device; its private half signs nothing today (the
+/// keystore envelope is signed with the factory key, see `keystore.rs`).
 pub const KEY_AUTHORITY_ROOT_DN: &str = "CN=sumo-ca root,O=sumo";
 /// The device **identity** root DN — a DISTINCT CA: it signs device TLS leaf
 /// certs, and its public half is the fleet-wide identity trust anchor every node
