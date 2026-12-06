@@ -27,6 +27,8 @@ workspace, so `cargo test --workspace` at the root does not build or run it.
 | `rollback_owed_restart_refuses_new_update` | §4, §7, §10 | as above up to the rollback; update to next exits non-zero, no restart, every read unchanged |
 | `rollback_owed_restart_survives_power_loss` | §10, rule 4, §7 | as above up to the rollback, then power loss: the boot is the owed restart, `Idle` on base |
 | `commit_after_trial` | §7, §5 | on base, next `--trial`, `unit commit`: exit 0, no restart, `Idle` on next |
+| `rename_rollback` | §7, §8 | on next, next-renamed `--trial`: no restart, `Trial` for `alpha`/`beta` showing the new labels; `unit rollback`: exit 0, no restart, `Idle` at once on next's content and labels |
+| `mixed_rollback` | §7, §8, §10 | on base, mixed `--trial`: one restart, `Trial` for `alpha`/`beta`; `unit rollback`: exit 0, one restart, `Idle`, content and labels of base on every member |
 
 A test whose expectation the real system does not meet keeps the expectation
 as the document states it and is marked `#[ignore = "deviation: …"]`. Run
