@@ -76,7 +76,15 @@ cargo run -p cli -- unit commit            # node verdict: commit the open trial
 cargo run -p cli -- unit rollback [--no-restart]  # roll it back; the node restarts unless told not to
 cargo run -p cli -- unit restart           # restart the node, wait for the new boot
 cargo run -p cli -- unit wait              # wait until the unit answers
+cargo run -p cli -- unit provision         # provision a factory-fresh unit (refused once provisioned)
 ```
+
+`unit provision` asks the unit for a certificate request for its
+`device-decrypt` key, registers and enrolls the unit at the CA under the
+identification it states, mints its key store, installs it, waits for the node
+restart that activates it and reads back that the unit states itself
+provisioned. A unit that already states itself provisioned is refused before
+anything is written; there is no way back without a factory reset.
 
 `RELEASE` is a channel name the hub serves. The `rig` verbs below still work;
 `state`, `apply`, `campaign`, `commit-trials` and `rollback-trials` are replaced

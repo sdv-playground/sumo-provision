@@ -105,6 +105,22 @@ pub enum Error {
         after: std::time::Duration,
         what: String,
     },
+    #[error("the unit states no identification (node document `x-identification`)")]
+    NoIdentification,
+    #[error("the unit does not state whether it is provisioned (hsm data item `keys`)")]
+    ProvisionedUnstated,
+    #[error(
+        "unit '{identification}' is already provisioned; nothing was changed. There is no way \
+         back without a factory reset"
+    )]
+    AlreadyProvisioned { identification: String },
+    #[error("asking the unit for a certificate request: {0}")]
+    UnitCsr(String),
+    #[error(
+        "unit '{identification}' does not state itself provisioned after the key store install \
+         and restart"
+    )]
+    NotProvisionedAfterInstall { identification: String },
 }
 
 /// The [`Error::UpdateOpen`] text: what is open, and how it ends.
@@ -2350,17 +2366,31 @@ pub async fn unit_restart(
         }
         Err(e) => return Err(restart_refused(e)),
     }
+    let (_, after) = await_new_boot(&resolver, &paths, &before, insecure, ca_cert_pem).await?;
+    Ok(RestartOutcome {
+        boot_id_before: before,
+        boot_id_after: after,
+    })
+}
+
+/// Poll — following the device's scheme with `resolver` — until the node boot
+/// id (`/status/x-boot-id` at `paths`) differs from `before`, within the
+/// engine's node-reset budget. Returns the base that answered and the new boot id.
+async fn await_new_boot(
+    resolver: &dyn BaseResolver,
+    paths: &Paths,
+    before: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<(String, String), Error> {
     let after = Duration::from_secs(EngineTimeouts::default().ecu_reset_activation_secs);
     let deadline = tokio::time::Instant::now() + after;
     loop {
         if let Some(base) = resolver.resolve().await {
-            let read = fetch_rig_boot_id(&base, &paths, insecure, ca_cert_pem);
+            let read = fetch_rig_boot_id(&base, paths, insecure, ca_cert_pem);
             if let Ok(Ok(now)) = tokio::time::timeout(Duration::from_secs(5), read).await {
                 if now != before {
-                    return Ok(RestartOutcome {
-                        boot_id_before: before,
-                        boot_id_after: now,
-                    });
+                    return Ok((base, now));
                 }
             }
         }
@@ -2436,6 +2466,197 @@ pub async fn unit_wait(
         }
         tokio::time::sleep((deadline - now).min(Duration::from_secs(1))).await;
     }
+}
+
+// --- provisioning ------------------------------------------------------------
+
+/// What [`unit_provision`] did: the unit it provisioned, as it states its
+/// identification, and the node boot id before and after the activating restart.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProvisionOutcome {
+    pub identification: String,
+    pub boot_id_before: String,
+    pub boot_id_after: String,
+}
+
+/// Provision a factory-fresh unit so it accepts software signed by Tower 2:
+/// read its identification and whether it states itself provisioned (the hsm
+/// member's `keys` data item, `provisioned`), and refuse — before anything is
+/// written to the CA or the unit — when it states no identification
+/// ([`Error::NoIdentification`]), does not state its provisioning
+/// ([`Error::ProvisionedUnstated`]) or is already provisioned
+/// ([`Error::AlreadyProvisioned`]). Then: the unit's certificate request for
+/// its `device-decrypt` key (`x-csr`), register the identification at Tower 1
+/// and enroll that key there, mint the key store (sw-authority = Tower 2's
+/// signer), install it ([`flash_keystore_activated`]: the install
+/// unauthenticated, the activating node restart tokenless over plain HTTP and
+/// with `token` over https), wait for the node's new boot and read the unit
+/// again: it must now state itself provisioned
+/// ([`Error::NotProvisionedAfterInstall`] otherwise). Tower 1's register and
+/// enroll are repeatable, so a run that stopped half-way on a still
+/// unprovisioned unit can be run again. `/v1` only: the legacy tree states no
+/// identification. **Destructive: provisions the unit.**
+#[cfg_attr(not(feature = "dialect-v1"), allow(unused_variables))]
+pub async fn unit_provision(
+    rig_url: &str,
+    ca_url: &str,
+    hub_url: &str,
+    token: RigToken,
+    dialect: Dialect,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<ProvisionOutcome, Error> {
+    match dialect {
+        #[cfg(feature = "dialect-legacy")]
+        Dialect::Legacy => Err(Error::NoIdentification),
+        #[cfg(feature = "dialect-v1")]
+        Dialect::V1 => {
+            v1_unit_provision(rig_url, ca_url, hub_url, token, insecure, ca_cert_pem).await
+        }
+    }
+}
+
+#[cfg(feature = "dialect-v1")]
+async fn v1_unit_provision(
+    rig_url: &str,
+    ca_url: &str,
+    hub_url: &str,
+    token: RigToken,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<ProvisionOutcome, Error> {
+    let identification = v1_unit_identity(rig_url, insecure, ca_cert_pem)
+        .await?
+        .identification
+        .ok_or(Error::NoIdentification)?;
+    let paths = Paths::v1(
+        discover_node(rig_url, insecure, ca_cert_pem)
+            .await
+            .map_err(Error::Discovery)?,
+    );
+    if unit_provisioned(rig_url, &paths, insecure, ca_cert_pem).await? {
+        return Err(Error::AlreadyProvisioned { identification });
+    }
+    let before = fetch_rig_boot_id(rig_url, &paths, insecure, ca_cert_pem)
+        .await
+        .map_err(EngineError::from)?;
+
+    let csr = unit_csr(rig_url, &paths, "device-decrypt", insecure, ca_cert_pem).await?;
+    let ca = IdentityClient::new(ca_url);
+    ca.register_device(&wire::RegisterDevice {
+        id: identification.clone(),
+        model: None,
+        pubkey: None,
+    })
+    .await?;
+    ca.enroll(&identification, "device-decrypt", csr.as_bytes())
+        .await?;
+    let sw_authority = SoftwareClient::new(hub_url).signer_pubkey().await?;
+    let sw_authority_hex: String = sw_authority.iter().map(|b| format!("{b:02x}")).collect();
+    let keystore = ca.mint_keystore(&identification, &sw_authority_hex).await?;
+
+    let resolver = Arc::new(ProbingBaseResolver::new(
+        rig_url,
+        Dialect::V1,
+        insecure,
+        ca_cert_pem,
+    ));
+    flash_keystore_activated(
+        rig_url,
+        keystore,
+        sw_authority,
+        RigToken::fixed(String::new()),
+        token,
+        Dialect::V1,
+        insecure,
+        ca_cert_pem,
+        resolver.clone(),
+    )
+    .await?;
+    let (base, after) =
+        await_new_boot(resolver.as_ref(), &paths, &before, insecure, ca_cert_pem).await?;
+    if !unit_provisioned(&base, &paths, insecure, ca_cert_pem).await? {
+        return Err(Error::NotProvisionedAfterInstall { identification });
+    }
+    Ok(ProvisionOutcome {
+        identification,
+        boot_id_before: before,
+        boot_id_after: after,
+    })
+}
+
+/// Whether the unit states itself provisioned: `provisioned` in the hsm
+/// member's `keys` data item (an ISO 17978-3 `ReadValue`). A unit that serves
+/// no such item states nothing: [`Error::ProvisionedUnstated`].
+#[cfg(feature = "dialect-v1")]
+async fn unit_provisioned(
+    base: &str,
+    paths: &Paths,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<bool, Error> {
+    #[derive(Deserialize)]
+    struct Keys {
+        provisioned: bool,
+    }
+    let client =
+        device_http_client(insecure, ca_cert_pem).map_err(|e| Error::UnitRead(e.to_string()))?;
+    let url = format!(
+        "{}{}",
+        base.trim_end_matches('/'),
+        paths.member_res("hsm", "/data/keys")
+    );
+    read_unit::<ReadValue<Keys>>(&client, &url)
+        .await?
+        .map(|v| v.data.provisioned)
+        .ok_or(Error::ProvisionedUnstated)
+}
+
+/// The unit's certificate request for its `key_id` key: the hsm member's
+/// `x-csr` operation, sent tokenless. Returned as PEM — Tower 1 takes PEM as
+/// well as DER — carrying the unit's `result.csr_der_base64` unchanged, wrapped
+/// at 64 columns.
+#[cfg(feature = "dialect-v1")]
+async fn unit_csr(
+    base: &str,
+    paths: &Paths,
+    key_id: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<String, Error> {
+    #[derive(Deserialize)]
+    struct Execution {
+        result: Csr,
+    }
+    #[derive(Deserialize)]
+    struct Csr {
+        csr_der_base64: String,
+    }
+    let url = format!(
+        "{}{}",
+        base.trim_end_matches('/'),
+        paths.member_res("hsm", "/operations/x-csr/executions")
+    );
+    let failed = |e: reqwest::Error| Error::UnitCsr(format!("{url}: {e}"));
+    let execution: Execution = device_http_client(insecure, ca_cert_pem)
+        .map_err(failed)?
+        .post(&url)
+        .json(&serde_json::json!({ "key_id": key_id }))
+        .send()
+        .await
+        .map_err(failed)?
+        .error_for_status()
+        .map_err(failed)?
+        .json()
+        .await
+        .map_err(failed)?;
+    let mut pem = String::from("-----BEGIN CERTIFICATE REQUEST-----\n");
+    for line in execution.result.csr_der_base64.as_bytes().chunks(64) {
+        pem.push_str(&String::from_utf8_lossy(line));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE REQUEST-----\n");
+    Ok(pem)
 }
 
 // --- adapter helpers -------------------------------------------------------
