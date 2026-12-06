@@ -1,0 +1,22 @@
+[package]
+name = "conformance-suite"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Conformance suite: proves update-behaviour.md end to end against a unit, driving only sumo-provision."
+
+# Its own workspace: not a member of the root one, so the root CI matrix is
+# untouched. Dependency versions follow the root workspace's.
+[workspace]
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+serde_json = "1"
+tempfile = "3"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+# Create and drop the towers' databases.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { version = "1", features = ["rt"] }
