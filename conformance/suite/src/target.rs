@@ -51,7 +51,8 @@ pub trait Target {
 }
 
 /// The target for test `name`, or `None` (after saying why) when nothing is
-/// configured, so the test is skipped.
+/// configured, so the test is skipped. With `SUITE_REQUIRE` set a missing
+/// target fails the test instead (CI).
 pub fn for_test(name: &str) -> Option<Box<dyn Target>> {
     if std::env::var_os("SUITE_UNIT_URL").is_some() {
         panic!(
@@ -61,6 +62,9 @@ pub fn for_test(name: &str) -> Option<Box<dyn Target>> {
     }
     match reference::Config::from_env() {
         Ok(config) => Some(Box::new(reference::ReferenceTarget::start(&config, name))),
+        Err(missing) if std::env::var_os("SUITE_REQUIRE").is_some() => {
+            panic!("SUITE_REQUIRE is set, but the reference target is missing {missing}")
+        }
         Err(missing) => {
             eprintln!(
                 "[suite] {name}: SKIPPED — neither SUITE_UNIT_URL nor the reference target \

@@ -78,7 +78,18 @@ for `CARGO_TARGET_DIR`). Each test prints a summary line:
 `[suite] <test>: pass, restarts per tool run [..], <seconds>`.
 
 Without these variables every test is skipped with a message naming what is
-missing.
+missing. With `SUITE_REQUIRE` set (any value) a missing variable fails the test
+instead.
+
+## In CI
+
+The workflow `.github/workflows/conformance.yml` runs the suite on every pull
+request and push to `main`: it builds the tool and the towers, the reference
+node from the machine manager repository at the tag in its
+`REFERENCE_NODE_TAG` (`v0.1.54`), starts Postgres as a service, and runs
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
+`cargo test -- --nocapture` here with `SUITE_REQUIRE=1`, so a skipped test is
+a failed run.
 
 ## Parameters
 
@@ -88,6 +99,7 @@ missing.
 | `SUITE_REFERENCE_NODE` | the `reference-node` binary |
 | `SUITE_CA_BIN`, `SUITE_HUB_BIN` | the `sumo-ca` and `sumo-hub` binaries |
 | `SUITE_DATABASE_URL` | a Postgres server URL with create-database rights; the database in its path is only used to connect |
+| `SUITE_REQUIRE` | set: a missing target fails the test instead of skipping it |
 | `SUITE_UNIT_URL`, `SUITE_HUB_URL`, `SUITE_CA_URL` | a unit and towers already running (hardware target) |
 | `SUITE_RELEASE_A`, `SUITE_RELEASE_B`, `SUITE_RELEASE_B_RENAMED`, `SUITE_RELEASE_MIXED` | the hardware target's release names |
 
