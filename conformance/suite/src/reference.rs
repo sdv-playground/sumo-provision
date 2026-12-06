@@ -340,25 +340,53 @@ impl Target for ReferenceTarget {
     }
 
     fn make_release(&mut self, release: Release) -> ReleaseSpec {
-        let (la, lb, lbr, lm) = (
-            self.label("A"),
-            self.label("B"),
-            self.label("B-renamed"),
-            self.label("MIXED"),
+        let (base, next, renamed, mixed) = (
+            self.label("base"),
+            self.label("next"),
+            self.label("next-renamed"),
+            self.label("mixed"),
         );
         // Per member: (content variant, label).
         let (suffix, version, plan): (&str, &str, [(&str, &str); 4]) = match release {
-            Release::A => ("a", &la, [("a", &la), ("a", &la), ("a", &la), ("a", &la)]),
-            Release::B => ("b", &lb, [("b", &lb), ("b", &lb), ("a", &la), ("a", &la)]),
-            Release::BRenamed => (
-                "b-renamed",
-                &lbr,
-                [("b", &lbr), ("b", &lbr), ("a", &la), ("a", &la)],
+            Release::Base => (
+                "base",
+                &base,
+                [
+                    ("base", &base),
+                    ("base", &base),
+                    ("base", &base),
+                    ("base", &base),
+                ],
+            ),
+            Release::Next => (
+                "next",
+                &next,
+                [
+                    ("next", &next),
+                    ("next", &next),
+                    ("base", &base),
+                    ("base", &base),
+                ],
+            ),
+            Release::NextRenamed => (
+                "next-renamed",
+                &renamed,
+                [
+                    ("next", &renamed),
+                    ("next", &renamed),
+                    ("base", &base),
+                    ("base", &base),
+                ],
             ),
             Release::Mixed => (
                 "mixed",
-                &lm,
-                [("m", &lm), ("a", &lm), ("a", &la), ("a", &la)],
+                &mixed,
+                [
+                    ("mixed", &mixed),
+                    ("base", &mixed),
+                    ("base", &base),
+                    ("base", &base),
+                ],
             ),
         };
         let mut ids = Vec::new();
