@@ -467,3 +467,83 @@ fn commit_after_trial() {
     assert_eq!(state.phase, "Idle", "{:?}", state.raw);
     case.assert_on(&next);
 }
+
+/// 14. On next, next-renamed in trial, then rolled back: the renames owe
+///     nothing, so no restart; idle at once on next's content and labels.
+///
+/// §8 (a rename owes no restart; it is in trial until the node verdict and the
+/// unit shows the new label meanwhile; "Rollback removes it; the unit shows the
+/// old label again"), §7 ("A rollback of renames alone owes nothing: the unit
+/// is idle at once").
+#[test]
+fn rename_rollback() {
+    let Some(mut case) = Case::start("rename_rollback") else {
+        return;
+    };
+    let next = case.release(Release::Next);
+    case.install(&next);
+    let renamed = case.release(Release::NextRenamed);
+    let trial = case
+        .cli(&["unit", "update", &renamed.name, "--trial"])
+        .expect_ok();
+    // §8: a rename owes no restart and is in trial, showing the new label.
+    assert_eq!(trial.restarts(), 0, "{trial}");
+    let state = case.unit.update_state();
+    assert_eq!(state.phase, "Trial", "{:?}", state.raw);
+    assert_eq!(state.members, ["alpha", "beta"], "{:?}", state.raw);
+    case.assert_on(&renamed);
+
+    let run = case.cli(&["unit", "rollback"]).expect_ok();
+
+    // §7: a rollback of renames alone owes nothing; idle at once, no
+    // `RebootPending` in between.
+    assert_eq!(run.restarts(), 0, "{run}");
+    let state = case.unit.update_state();
+    assert_eq!(state.phase, "Idle", "{:?}", state.raw);
+    // §8: the unit shows the old label again, on the same content.
+    case.assert_on(&next);
+}
+
+/// 15. On base, mixed in trial, then rolled back: one node restart for the
+///     content member, then idle, and every member, the changed one and the
+///     renamed one, shows base's content and label again.
+///
+/// §8 (in a campaign with content updates the renamed members ride along: the
+/// node restarts once for the others, and the one verdict settles all; a
+/// rollback removes the rename), §7 (rollback returns every member to its
+/// previous content and label; a rollback of content owes the node a restart,
+/// after which the unit is idle), §10 (on `/v1` the orchestrator takes that
+/// restart).
+#[test]
+fn mixed_rollback() {
+    let Some(mut case) = Case::start("mixed_rollback") else {
+        return;
+    };
+    let base = case.release(Release::Base);
+    case.install(&base);
+    let mixed = case.release(Release::Mixed);
+    // Relative to base, mixed changes `alpha`'s content and label and renames
+    // `beta` (same content, new label); `gamma` and `delta` stay as they are.
+    assert_ne!(mixed.members["alpha"].parts, base.members["alpha"].parts);
+    assert_eq!(mixed.members["beta"].parts, base.members["beta"].parts);
+    assert_ne!(mixed.members["beta"].label, base.members["beta"].label);
+    let trial = case
+        .cli(&["unit", "update", &mixed.name, "--trial"])
+        .expect_ok();
+    // §8: one node restart for the content member; both members in the trial.
+    assert_eq!(trial.restarts(), 1, "{trial}");
+    let state = case.unit.update_state();
+    assert_eq!(state.phase, "Trial", "{:?}", state.raw);
+    assert_eq!(state.members, ["alpha", "beta"], "{:?}", state.raw);
+    case.assert_on(&mixed);
+
+    let run = case.cli(&["unit", "rollback"]).expect_ok();
+
+    // §7 and §10: the content rollback owes the node a restart; it is taken.
+    assert_eq!(run.restarts(), 1, "{run}");
+    let state = case.unit.update_state();
+    assert_eq!(state.phase, "Idle", "{:?}", state.raw);
+    // §7 and §8: the one verdict settles all; `alpha` has base's content and
+    // label again, `beta` base's label.
+    case.assert_on(&base);
+}
