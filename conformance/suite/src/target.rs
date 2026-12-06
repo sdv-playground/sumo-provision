@@ -1,6 +1,6 @@
-//! What the suite runs against. A target gives a test one fresh, provisioned
-//! unit plus the two things only the target can do: cut the unit's power and
-//! make the releases.
+//! What the suite runs against. A target gives a test one fresh unit,
+//! provisioned unless the test asks otherwise, plus the two things only the
+//! target can do: cut the unit's power and make the releases.
 
 use std::collections::BTreeMap;
 
@@ -36,7 +36,7 @@ pub struct ReleaseSpec {
     pub members: BTreeMap<String, Expected>,
 }
 
-/// One fresh, provisioned unit and the hooks only its target can serve.
+/// One fresh unit and the hooks only its target can serve.
 pub trait Target {
     /// Where the unit, the towers and the tool are.
     fn env(&self) -> &Env;
@@ -50,10 +50,11 @@ pub trait Target {
     fn make_release(&mut self, release: Release) -> ReleaseSpec;
 }
 
-/// The target for test `name`, or `None` (after saying why) when nothing is
-/// configured, so the test is skipped. With `SUITE_REQUIRE` set a missing
+/// The target for test `name`, its unit provisioned if `provisioned`, or
+/// `None` (after saying why) when nothing is configured, so the test is
+/// skipped. With `SUITE_REQUIRE` set a missing
 /// target fails the test instead (CI).
-pub fn for_test(name: &str) -> Option<Box<dyn Target>> {
+pub fn for_test(name: &str, provisioned: bool) -> Option<Box<dyn Target>> {
     if std::env::var_os("SUITE_UNIT_URL").is_some() {
         panic!(
             "SUITE_UNIT_URL is set, but a hardware target is not available yet; \
@@ -61,7 +62,11 @@ pub fn for_test(name: &str) -> Option<Box<dyn Target>> {
         );
     }
     match reference::Config::from_env() {
-        Ok(config) => Some(Box::new(reference::ReferenceTarget::start(&config, name))),
+        Ok(config) => Some(Box::new(reference::ReferenceTarget::start(
+            &config,
+            name,
+            provisioned,
+        ))),
         Err(missing) if std::env::var_os("SUITE_REQUIRE").is_some() => {
             panic!("SUITE_REQUIRE is set, but the reference target is missing {missing}")
         }

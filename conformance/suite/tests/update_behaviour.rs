@@ -22,8 +22,17 @@ struct Case {
 impl Case {
     /// `None` when no target is configured (the test is skipped).
     fn start(name: &'static str) -> Option<Self> {
+        Self::start_with(name, true)
+    }
+
+    /// As [`Case::start`], with a unit that is not provisioned yet.
+    fn start_unprovisioned(name: &'static str) -> Option<Self> {
+        Self::start_with(name, false)
+    }
+
+    fn start_with(name: &'static str, provisioned: bool) -> Option<Self> {
         let started = Instant::now();
-        let target = target::for_test(name)?;
+        let target = target::for_test(name, provisioned)?;
         let unit = Unit::connect(&target.env().unit_url);
         Some(Self {
             name,
@@ -280,4 +289,48 @@ fn trial_survives_power_loss() {
     let state = case.unit.update_state();
     assert_eq!(state.phase, "Idle", "{:?}", state.raw);
     case.assert_on(&b);
+}
+
+/// 8. A fresh unit is provisioned by `unit provision`: it states itself
+///    provisioned after one node restart, under the same identification.
+///
+/// §5 (activating a new key store is always a node restart), §9 (proven by
+/// reads: the boot id, `x-identification`, and the unit's own provisioned
+/// statement, `hsm` `keys`).
+#[test]
+fn provision() {
+    let Some(mut case) = Case::start_unprovisioned("provision") else {
+        return;
+    };
+    assert!(
+        !case.unit.provisioned(),
+        "a fresh unit states itself provisioned"
+    );
+    let id = case.unit.identification();
+
+    let run = case.cli(&["unit", "provision"]).expect_ok();
+
+    assert!(case.unit.provisioned(), "{run}");
+    assert_eq!(run.restarts(), 1, "{run}");
+    assert_eq!(case.unit.identification(), id, "{run}");
+}
+
+/// 9. On a provisioned unit, `unit provision` is refused without any change:
+///    exit non-zero, no restart, every read unchanged.
+///
+/// Rule 1 (the run reads the unit and finds it provisioned), §9 (proven by
+/// reads before and after: no witness changes).
+#[test]
+fn provision_refused_when_provisioned() {
+    let Some(mut case) = Case::start("provision_refused_when_provisioned") else {
+        return;
+    };
+    let before = case.snapshot();
+    assert!(before.provisioned, "{before:?}");
+
+    let refused = case.cli(&["unit", "provision"]);
+
+    assert!(!refused.ok(), "provisioning a provisioned unit: {refused}");
+    assert_eq!(refused.restarts(), 0, "{refused}");
+    assert_eq!(case.snapshot(), before, "the refused run changed the unit");
 }
