@@ -14,6 +14,7 @@
 //! device copy-forwards the content from its own active bank, digest-verified.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use client::{ClientError, IdentityClient, MinterClient, SoftwareClient};
@@ -89,6 +90,33 @@ pub enum Error {
          sent over plain HTTP"
     )]
     TokenlessRestartRefused(EngineError),
+    #[error("{}", open_update_message(.phase, .components, .reboot_reason.as_deref()))]
+    UpdateOpen {
+        phase: String,
+        components: Vec<String>,
+        reboot_reason: Option<String>,
+    },
+    #[error("reading the unit: {0}")]
+    UnitRead(String),
+    #[error("restart refused by the unit: HTTP {status}: {message}")]
+    RestartRefused { status: u16, message: String },
+    #[error("timed out after {after:?} waiting for {what}")]
+    WaitTimedOut {
+        after: std::time::Duration,
+        what: String,
+    },
+}
+
+/// The [`Error::UpdateOpen`] text: what is open, and how it ends.
+fn open_update_message(phase: &str, components: &[String], reboot_reason: Option<&str>) -> String {
+    let reason = match (phase, reboot_reason) {
+        ("RebootPending", Some(r)) => format!(" (restart reason: {r})"),
+        _ => String::new(),
+    };
+    format!(
+        "the unit has an open update: phase {phase}{reason}, members {components:?} — it must be \
+         committed, rolled back or the node restarted before a new campaign"
+    )
 }
 
 /// The node's update-transaction state, read from the device's
@@ -104,6 +132,10 @@ pub struct NodeUpdateState {
     /// orchestrator tell a fresh boot from a stale poll; not acted on yet.
     #[serde(default)]
     pub node_boot_id: Option<String>,
+    /// Why a `RebootPending` node owes its restart: `activation` or `rollback`,
+    /// verbatim. Absent on older units.
+    #[serde(default)]
+    pub reboot_reason: Option<String>,
 }
 
 impl NodeUpdateState {
@@ -182,6 +214,7 @@ pub async fn node_update_state(
                 phase: "Idle".to_string(),
                 components: Vec::new(),
                 node_boot_id: None,
+                reboot_reason: None,
             });
         }
         resp
@@ -1658,6 +1691,16 @@ pub async fn campaign_execute_with_resolver(
     only: Option<&[&str]>,
     base_resolver: Arc<dyn BaseResolver>,
 ) -> Result<Vec<ComponentFlashResult>, Error> {
+    // Never start on an open update — a restart owed or a trial awaiting its
+    // verdict: a new campaign would compound it. Settling it is the caller's.
+    let state = node_update_state(rig_url, dialect, insecure, ca_cert_pem).await?;
+    if state.is_unresolved() {
+        return Err(Error::UpdateOpen {
+            phase: state.phase,
+            components: state.components,
+            reboot_reason: state.reboot_reason,
+        });
+    }
     // The signed L1 IS the plan: fan it out into per-component jobs once. The
     // observed tree carries each component's update mode — the same source the
     // engine's no-mix guard reads off the device — used to group the jobs.
@@ -2108,10 +2151,291 @@ pub async fn flash_rollback_trials(
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<(), Error> {
-    verdict_engine(rig_url, token, true, dialect, insecure, ca_cert_pem)
-        .rollback_node_trials()
-        .await?;
+    flash_rollback_trials_with(rig_url, token, true, dialect, insecure, ca_cert_pem).await?;
     Ok(())
+}
+
+/// What a node rollback left behind.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct RollbackOutcome {
+    /// The node still owes the restart the rollback asked for (`restart` was
+    /// false): the rolled-back members keep running until it boots again.
+    pub restart_owed: bool,
+    /// The node booted again during the call (its boot id changed): the engine
+    /// gave the restart the rollback owed.
+    pub restarted: bool,
+}
+
+/// [`flash_rollback_trials`], choosing who gives the restart a `/v1` rollback
+/// owes: `restart` = the engine, right away (as [`flash_rollback_trials`]
+/// does); `false` = the caller, and the outcome says whether one is owed.
+pub async fn flash_rollback_trials_with(
+    rig_url: &str,
+    token: RigToken,
+    restart: bool,
+    dialect: Dialect,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<RollbackOutcome, Error> {
+    let engine = verdict_engine(rig_url, token, true, dialect, insecure, ca_cert_pem)
+        .with_rollback_restart(restart);
+    if !restart {
+        engine.rollback_node_trials().await?;
+        return Ok(RollbackOutcome {
+            restart_owed: engine.rollback_restart_owed().await?,
+            restarted: false,
+        });
+    }
+    // The node's boot id before and after tells whether the engine restarted it.
+    let paths = tokio::sync::OnceCell::new();
+    let before = read_rig_boot_id(&paths, dialect, rig_url, insecure, ca_cert_pem)
+        .await
+        .ok()
+        .map(|(_, b)| b);
+    engine.rollback_node_trials().await?;
+    let after = read_rig_boot_id(&paths, dialect, &engine.server_url(), insecure, ca_cert_pem)
+        .await
+        .ok()
+        .map(|(_, b)| b);
+    Ok(RollbackOutcome {
+        restart_owed: false,
+        restarted: matches!((before, after), (Some(b), Some(a)) if a != b),
+    })
+}
+
+// --- the unit's own facts, node restart, wait ------------------------------
+
+/// What the unit states about itself on `/v1`, verbatim — never interpreted.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UnitIdentity {
+    /// The node document's `x-identification`: the unit's roster id.
+    pub identification: Option<String>,
+    /// The node's `x-ota-update-target` data item.
+    pub update_target: Option<UpdateTarget>,
+}
+
+/// The `(device, architecture)` a unit updates to, as it states them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTarget {
+    pub device: String,
+    pub architecture: String,
+}
+
+/// Read what the unit states about itself ([`UnitIdentity`]): the node
+/// document's `x-identification` and the node's `x-ota-update-target` data item.
+/// An absent member or a 404 is `None`; a `/v1` server without a node has no
+/// node document, so no identification. `/v1` only: on the legacy tree both are
+/// `None`, without a request.
+#[cfg_attr(not(feature = "dialect-v1"), allow(unused_variables))]
+pub async fn unit_identity(
+    rig_url: &str,
+    dialect: Dialect,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<UnitIdentity, Error> {
+    match dialect {
+        #[cfg(feature = "dialect-legacy")]
+        Dialect::Legacy => Ok(UnitIdentity::default()),
+        #[cfg(feature = "dialect-v1")]
+        Dialect::V1 => v1_unit_identity(rig_url, insecure, ca_cert_pem).await,
+    }
+}
+
+#[cfg(feature = "dialect-v1")]
+async fn v1_unit_identity(
+    rig_url: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<UnitIdentity, Error> {
+    let node = discover_node(rig_url, insecure, ca_cert_pem)
+        .await
+        .map_err(Error::Discovery)?;
+    let paths = Paths::v1(node.clone());
+    let client =
+        device_http_client(insecure, ca_cert_pem).map_err(|e| Error::UnitRead(e.to_string()))?;
+    let base = rig_url.trim_end_matches('/');
+    let identification = match node {
+        Some(_) => {
+            read_unit::<serde_json::Value>(&client, &format!("{base}{}", paths.node_level("")))
+                .await?
+                .and_then(|doc| {
+                    doc.get("x-identification")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+        }
+        None => None,
+    };
+    let update_target = read_unit::<ReadValue<UpdateTarget>>(
+        &client,
+        &format!("{base}{}", paths.node_level("/data/x-ota-update-target")),
+    )
+    .await?
+    .map(|v| v.data);
+    Ok(UnitIdentity {
+        identification,
+        update_target,
+    })
+}
+
+/// GET `url` as JSON; `None` on 404, any other non-2xx is the error.
+#[cfg(feature = "dialect-v1")]
+async fn read_unit<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Option<T>, Error> {
+    let read = |e: reqwest::Error| Error::UnitRead(format!("{url}: {e}"));
+    let resp = client.get(url).send().await.map_err(read)?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    resp.error_for_status()
+        .map_err(read)?
+        .json()
+        .await
+        .map(Some)
+        .map_err(read)
+}
+
+/// The node's boot id before and after [`unit_restart`].
+#[derive(Debug, Clone, Serialize)]
+pub struct RestartOutcome {
+    pub boot_id_before: String,
+    pub boot_id_after: String,
+}
+
+/// Restart the node and wait until it answers on a new boot: find the base the
+/// unit answers on ([`ProbingBaseResolver`]; `rig_url` when none answers), read
+/// the node boot id there (`/status/x-boot-id`), send the node restart
+/// (`PUT {node}/status/restart`, `hard`) there, then poll — following the
+/// device's scheme — until the boot id differs, within the engine's node-reset
+/// budget. No token is minted or sent over plain HTTP: on an `http://` base the
+/// restart goes out tokenless, and a 401/403 to it is the refusal; over https
+/// `token` is the bearer. A connection lost after sending counts as sent (the
+/// node went down mid-answer). A refusal the unit answers is
+/// [`Error::RestartRefused`] with the unit's own message. Never forced, never
+/// retried.
+pub async fn unit_restart(
+    rig_url: &str,
+    token: RigToken,
+    dialect: Dialect,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<RestartOutcome, Error> {
+    let resolver = ProbingBaseResolver::new(rig_url, dialect, insecure, ca_cert_pem);
+    let base = resolver
+        .resolve()
+        .await
+        .unwrap_or_else(|| rig_url.to_string());
+    let paths = tokio::sync::OnceCell::new();
+    let (paths, before) = read_rig_boot_id(&paths, dialect, &base, insecure, ca_cert_pem)
+        .await
+        .map_err(EngineError::from)?;
+    // A bearer over plain HTTP is readable on the wire: none is minted or sent.
+    let bearer = if base.starts_with("http://") {
+        String::new()
+    } else {
+        token.token("").await?
+    };
+    let client = if bearer.is_empty() {
+        SovdClient::new_verifying(&base, insecure, ca_cert_pem)?
+    } else {
+        SovdClient::with_bearer_token_verifying(&base, &bearer, insecure, ca_cert_pem)?
+    }
+    .with_paths(paths.clone());
+    match client.system_restart(None, "hard").await {
+        Ok(()) => {}
+        Err(e) if is_connect_level(&e) => {
+            tracing::info!(error = %e, "restart request did not return — the node went down mid-answer");
+        }
+        Err(e) => return Err(restart_refused(e)),
+    }
+    let after = Duration::from_secs(EngineTimeouts::default().ecu_reset_activation_secs);
+    let deadline = tokio::time::Instant::now() + after;
+    loop {
+        if let Some(base) = resolver.resolve().await {
+            let read = fetch_rig_boot_id(&base, &paths, insecure, ca_cert_pem);
+            if let Ok(Ok(now)) = tokio::time::timeout(Duration::from_secs(5), read).await {
+                if now != before {
+                    return Ok(RestartOutcome {
+                        boot_id_before: before,
+                        boot_id_after: now,
+                    });
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::WaitTimedOut {
+                after,
+                what: format!("the node to answer on a new boot (boot id before: {before})"),
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// A request that got no answer: sent, but the connection was lost.
+fn is_connect_level(e: &SovdClientError) -> bool {
+    matches!(
+        e,
+        SovdClientError::HttpError(_)
+            | SovdClientError::ConnectionFailed(_)
+            | SovdClientError::IoError(_)
+            | SovdClientError::Timeout
+    )
+}
+
+/// The unit's answer to a restart it did not take, with its message verbatim.
+fn restart_refused(e: SovdClientError) -> Error {
+    match e {
+        SovdClientError::ServerError { status, message } => {
+            Error::RestartRefused { status, message }
+        }
+        SovdClientError::SecurityAccessDenied(message) => Error::RestartRefused {
+            status: 403,
+            message,
+        },
+        SovdClientError::ComponentNotFound(message)
+        | SovdClientError::ParameterNotFound(message) => Error::RestartRefused {
+            status: 404,
+            message,
+        },
+        e => Error::Sovd(e),
+    }
+}
+
+/// Poll until the unit answers its node update state ([`node_update_state`],
+/// following the device's scheme with a [`ProbingBaseResolver`]) and return it.
+/// `timeout` `None` = the engine's node-reset budget.
+pub async fn unit_wait(
+    rig_url: &str,
+    timeout: Option<Duration>,
+    dialect: Dialect,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<NodeUpdateState, Error> {
+    let after = timeout.unwrap_or(Duration::from_secs(
+        EngineTimeouts::default().ecu_reset_activation_secs,
+    ));
+    let resolver = ProbingBaseResolver::new(rig_url, dialect, insecure, ca_cert_pem);
+    let deadline = tokio::time::Instant::now() + after;
+    let mut last = "no answer".to_string();
+    loop {
+        if let Some(base) = resolver.resolve().await {
+            match node_update_state(&base, dialect, insecure, ca_cert_pem).await {
+                Ok(state) => return Ok(state),
+                Err(e) => last = e.to_string(),
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(Error::WaitTimedOut {
+                after,
+                what: format!("the unit's update state (last: {last})"),
+            });
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_secs(1))).await;
+    }
 }
 
 // --- adapter helpers -------------------------------------------------------

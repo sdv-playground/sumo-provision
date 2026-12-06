@@ -62,6 +62,26 @@ cargo run -p cli -- hub channel NAME    # a channel's desired vehicle tree
 cargo run -p cli -- ca ping             # Tower 1 health/version
 ```
 
+Drive a unit over SOVD `/v1`. The unit states its own identity and update
+target, so the common case needs no options; the connection comes from the
+environment (`SUMO_UNIT_URL`, default `http://localhost:4000`; `SUMO_HUB_URL`,
+`SUMO_CA_URL`; the token from `SOVD_TOKEN`, or `SOVD_MINTER_URL` +
+`SOVD_MINTER_OPERATOR_TOKEN`):
+
+```sh
+cargo run -p cli -- unit status            # identity, target, update state, components
+cargo run -p cli -- unit plan RELEASE      # what an update to RELEASE would do (reads only)
+cargo run -p cli -- unit update RELEASE [--trial] [--only COMPONENT]
+cargo run -p cli -- unit commit            # node verdict: commit the open trial
+cargo run -p cli -- unit rollback [--no-restart]  # roll it back; the node restarts unless told not to
+cargo run -p cli -- unit restart           # restart the node, wait for the new boot
+cargo run -p cli -- unit wait              # wait until the unit answers
+```
+
+`RELEASE` is a channel name the hub serves. The `rig` verbs below still work;
+`state`, `apply`, `campaign`, `commit-trials` and `rollback-trials` are replaced
+by `unit status`, `plan`, `update`, `commit` and `rollback`.
+
 Drive a rig over SOVD (`--url` / `SUMO_RIG_URL`):
 
 ```sh
@@ -77,7 +97,7 @@ The commands that write to the rig take `--device-id` and a token
 (`--token`, or `--minter-url` + `--operator-token`); `rig campaign` narrows a
 channel that serves several targets with `--device` / `--architecture`. `--dialect v1|legacy` (`SUMO_SOVD_DIALECT`)
 picks the SOVD tree the CLI speaks to the rig: `v1` is ISO 17978-3, `legacy`
-the original tree. There is no fallback from one to the other. Both are built
+the original tree; the `unit` verbs speak `v1` and refuse another. There is no fallback from one to the other. Both are built
 by default (cargo features `dialect-v1`, `dialect-legacy`).
 
 ### Container image
