@@ -161,11 +161,17 @@ unit and decide.
 **Rollback** returns every member to what it had before: the previous content
 and the previous label.
 
-Both are node-level and settle the whole trial (rule 7). After either one the
+Both are node-level and settle the whole trial (rule 7). After a commit the
 unit is idle and accepts a new campaign.
 
-A run that finds a unit already in trial does not start a campaign. The trial
-has to be settled first, by commit or rollback.
+A rollback of content owes the node a restart. Until the node has restarted,
+its update state reads `RebootPending` with restart reason `rollback`, and a
+new campaign is refused. After that restart the unit is idle and accepts a new
+campaign. A rollback of renames alone owes nothing: the unit is idle at once.
+
+A run that finds a unit already in trial, or owing a restart, does not start a
+campaign. The trial has to be settled first, by commit or rollback, and an
+owed restart taken.
 
 ## 8. Rename
 
