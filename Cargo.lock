@@ -2835,7 +2835,7 @@ dependencies = [
 [[package]]
 name = "sumo-sovd-flash-engine"
 version = "0.1.0"
-source = "git+https://github.com/sdv-playground/sumo-sovd.git?tag=v0.1.4#df260c6d398be56dcc90b16dd715af63db726776"
+source = "git+https://github.com/sdv-playground/sumo-sovd.git?tag=v0.1.5#77502b637da58675c279af85f639fbdcad18c3c1"
 dependencies = [
  "async-trait",
  "reqwest",

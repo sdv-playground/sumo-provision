@@ -5,12 +5,14 @@
 //! the reusable `client` library, so anything embedding the towers shares the
 //! same access layer.
 
+mod unit;
 mod vhsm;
 
 use std::io::Write;
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use client::{IdentityClient, SoftwareClient, TowerClient};
 use wire::ContentHash;
 
@@ -51,6 +53,8 @@ enum Command {
     Ca(CaArgs),
     /// Talk to a rig over SOVD.
     Rig(RigArgs),
+    /// Inspect and update a unit over SOVD /v1; it states its own identity and target.
+    Unit(unit::UnitArgs),
 }
 
 #[derive(Args, Debug)]
@@ -232,7 +236,7 @@ struct RigArgs {
 
 #[derive(Subcommand, Debug)]
 enum RigCmd {
-    /// Read the rig's observed state (the vehicle tree).
+    /// Read the rig's observed state (the vehicle tree). (replaced by `unit status`)
     State {
         /// Emit the tree as JSON (e.g. to capture a release).
         #[arg(long)]
@@ -261,7 +265,7 @@ enum RigCmd {
         plan: bool,
     },
     /// Plan how to bring the rig to a channel's desired state: the ship-set
-    /// resolved against Tower 2 (read-only — does not flash).
+    /// resolved against Tower 2 (read-only — does not flash). (replaced by `unit plan`)
     Apply {
         #[command(flatten)]
         sel: ChannelSel,
@@ -299,7 +303,7 @@ enum RigCmd {
     /// Plan + run the campaign to bring the rig to a channel's target state:
     /// groups the ship-set by update-mode into ordered transactions (each
     /// singleshot component its own step, then the banked group), reports the
-    /// plan, and with `--execute` runs the steps in order.
+    /// plan, and with `--execute` runs the steps in order. (replaced by `unit update`)
     Campaign {
         #[command(flatten)]
         sel: ChannelSel,
@@ -357,11 +361,13 @@ enum RigCmd {
     /// is the commit unit, never a single component. Use this after a
     /// node-reboot update (banked VMs): the device commits every component
     /// currently in trial, resolved from NV (no per-component update id needed).
+    /// (replaced by `unit commit`)
     CommitTrials {
         #[command(flatten)]
         auth: AuthArgs,
     },
     /// Roll the whole node's in-trial set back in ONE verdict — see `commit-trials`.
+    /// (replaced by `unit rollback`)
     RollbackTrials {
         #[command(flatten)]
         auth: AuthArgs,
@@ -430,6 +436,13 @@ struct AuthArgs {
     /// class, e.g. rig/emulated).
     #[arg(long)]
     device_id: String,
+    #[command(flatten)]
+    token: TokenArgs,
+}
+
+/// The SOVD bearer: a JWT, or minter creds to mint one.
+#[derive(Args, Debug)]
+struct TokenArgs {
     /// SOVD bearer JWT (skip minting).
     #[arg(long, env = "SOVD_TOKEN")]
     token: Option<String>,
@@ -455,7 +468,7 @@ async fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
 
-    let cli = Cli::parse();
+    let (cli, dialect_given) = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
     // Read the pinned CA root (PEM) once, up front, so a bad `--cacert` path fails
     // clearly before any work. `None` threads down as the unchanged (skip-verify /
     // system-roots) behaviour. The CLI owns the bytes; callees borrow `.as_deref()`.
@@ -472,7 +485,24 @@ async fn main() -> anyhow::Result<()> {
         Command::Rig(args) => {
             run_rig(args, cli.dialect, cli.insecure, ca_cert_pem.as_deref()).await
         }
+        Command::Unit(args) => {
+            let dialect = unit::dialect(cli.dialect, dialect_given)?;
+            unit::run(args, dialect, cli.insecure, ca_cert_pem.as_deref()).await
+        }
     }
+}
+
+/// Parse the command line, and tell whether `--dialect` / `SUMO_SOVD_DIALECT`
+/// was given (not the default) — the `unit` verbs default to `/v1` otherwise.
+fn parse_cli<I, T>(args: I) -> Result<(Cli, bool), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let matches = Cli::command().try_get_matches_from(args)?;
+    let given = matches.value_source("dialect") != Some(ValueSource::DefaultValue);
+    let cli = Cli::from_arg_matches(&matches).map_err(|e| e.format(&mut Cli::command()))?;
+    Ok((cli, given))
 }
 
 async fn run_hub(args: HubArgs) -> anyhow::Result<()> {
@@ -916,21 +946,6 @@ async fn run_rig(
                 println!("\n(plan only — re-run with --execute to run the campaign)");
                 return Ok(());
             }
-            // Detection (the orchestrator half): refuse to start a campaign while
-            // the rig has an unresolved prior transaction — a node reboot owed, or
-            // a trial awaiting its verdict — instead of compounding it (the bug).
-            // Names the components so the operator can resolve it first.
-            let node_state =
-                orchestrator::node_update_state(&args.url, dialect, insecure, ca_cert_pem).await?;
-            if node_state.is_unresolved() {
-                anyhow::bail!(
-                    "rig has an unresolved update transaction (phase {}, components {:?}) — \
-                     reboot the node, or commit/rollback the pending update (./commit.sh or \
-                     `rig rollback …`), before re-running the campaign",
-                    node_state.phase,
-                    node_state.components
-                );
-            }
             // Run the campaign over the shared engine (`run_campaign`): each
             // singleshot alone, then the banked group, with per-step health-gating
             // (`CameUp`) and — unless --no-commit — a per-step commit so the chain
@@ -1073,6 +1088,26 @@ fn rig_token(
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> anyhow::Result<orchestrator::RigToken> {
+    sovd_token(
+        &auth.token,
+        &auth.device_id,
+        rig_url,
+        dialect,
+        insecure,
+        ca_cert_pem,
+    )
+}
+
+/// [`rig_token`] from the token inputs alone; `who` names the device in the
+/// unauthenticated warning.
+fn sovd_token(
+    auth: &TokenArgs,
+    who: &str,
+    rig_url: &str,
+    dialect: orchestrator::Dialect,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> anyhow::Result<orchestrator::RigToken> {
     if let Some(t) = &auth.token {
         return Ok(orchestrator::RigToken::fixed(t.clone()));
     }
@@ -1105,7 +1140,7 @@ fn rig_token(
          connecting UNAUTHENTICATED. Unenforced ops go through; High-consequence \
          ops (reset) will 403. Provide --token <jwt> or --minter-url + \
          --operator-token to authenticate.",
-        auth.device_id
+        who
     );
     Ok(orchestrator::RigToken::fixed(String::new()))
 }

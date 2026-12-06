@@ -200,25 +200,26 @@ changes the unit.
 | How does this component update? | Its update mode: banked or singleshot, what it restarts in general, whether it takes a rename in place. |
 | What does this update owe? | The update status, after activation. |
 | Is a trial open, and for whom? | The node's update state: phase and members. |
+| Why does the node owe a restart? | The same state's restart reason, while the phase is `RebootPending`: `activation` or `rollback`. |
 | Did the node restart? | The node's boot id. |
+| Which unit is this? | The node document's `x-identification`: its roster id, verbatim. |
+| Which target does it update to? | The node's `x-ota-update-target`: device and architecture, verbatim. |
 
 A campaign is proven on a unit by these reads before, during and after it,
 never by the tool's own "done".
 
 ## 10. Known differences today
 
-- **The open-trial refusal is in the command line tool, not in the library.**
-  `orchestrator::campaign_execute` starts a campaign on a unit in trial; a
-  program that embeds the library has to check first. The unit itself refuses
-  the new update.
 - **The legacy tree has a verdict per component.** Rule 7 holds on `/v1`. On
   the legacy tree `rig commit` and `rig rollback` settle one component; the
   node-level verbs there are `commit-trials` and `rollback-trials`.
-- **Rollback of a content trial does not restart the node.** After a rollback
-  the unit reports the previous bank as active at once, but keeps running the
-  trial content until its next restart. The intended behaviour is not decided
-  yet: either the rollback owes a restart and says so, or the unit states
-  which content is running until then.
+- **Rollback of a content trial restarts the node on `/v1` only.** After a
+  rollback the unit reports the previous bank as active at once, but keeps
+  running the trial content until its next restart. On `/v1` it says so: its
+  update state reads `RebootPending` with restart reason `rollback`, and the
+  orchestrator restarts the node right away unless told to leave it
+  (`unit rollback --no-restart`, then `unit restart`). The legacy tree states
+  no such restart and gets none.
 - **No campaign-level test in this repository.** The step lifecycle is tested
   in the flash engine's repository, with a simulated unit. Nothing here runs
   towers, orchestrator and a unit together.
