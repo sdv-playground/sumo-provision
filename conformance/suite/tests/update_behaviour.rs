@@ -334,3 +334,134 @@ fn provision_refused_when_provisioned() {
     assert_eq!(refused.restarts(), 0, "{refused}");
     assert_eq!(case.snapshot(), before, "the refused run changed the unit");
 }
+
+/// On A, B in trial, then rolled back with the restart it owes left open: the
+/// start of tests 10 to 12. Asserts the rollback itself: exit 0, no restart,
+/// and the node states the restart it owes, for the trial's members.
+///
+/// §10 (on `/v1` the update state reads `RebootPending` with restart reason
+/// `rollback`; `unit rollback --no-restart` leaves the restart), §9 (the
+/// restart reason is read while the phase is `RebootPending`).
+fn rollback_owing_restart(case: &mut Case) -> (ReleaseSpec, ReleaseSpec) {
+    let a = case.release(Release::A);
+    case.install(&a);
+    let b = case.release(Release::B);
+    case.cli(&["unit", "update", &b.name, "--trial"])
+        .expect_ok();
+    let in_trial = case.unit.update_state();
+
+    let run = case.cli(&["unit", "rollback", "--no-restart"]).expect_ok();
+
+    assert_eq!(run.restarts(), 0, "{run}");
+    let state = case.unit.update_state();
+    assert_eq!(state.phase, "RebootPending", "{:?}", state.raw);
+    assert_eq!(
+        state.reboot_reason.as_deref(),
+        Some("rollback"),
+        "{:?}",
+        state.raw
+    );
+    assert_eq!(state.members, in_trial.members, "{:?}", state.raw);
+    assert_eq!(state.members, ["alpha", "beta"], "{:?}", state.raw);
+    (a, b)
+}
+
+/// 10. On A, B in trial, rolled back without the restart: the node owes it and
+///     already shows A; `unit restart` gives it, and the unit is idle on A.
+///
+/// §10 (on `/v1` a content rollback owes a node restart; "after a rollback the
+/// unit reports the previous bank as active at once, but keeps running the
+/// trial content until its next restart"; `unit rollback --no-restart`, then
+/// `unit restart`), §7 (rollback returns every member to its previous content
+/// and label; idle after).
+#[test]
+fn rollback_without_restart() {
+    let Some(mut case) = Case::start("rollback_without_restart") else {
+        return;
+    };
+    let (a, _) = rollback_owing_restart(&mut case);
+    // Until the restart the unit shows what it reports, the previous content
+    // and labels (§10), not the trial content it still runs. Rule 4 asks the
+    // shown label to belong to the content in effect; for this interval §10 is
+    // the document's own statement of what a unit shows.
+    case.assert_on(&a);
+
+    let run = case.cli(&["unit", "restart"]).expect_ok();
+
+    assert_eq!(run.restarts(), 1, "{run}");
+    let state = case.unit.update_state();
+    assert_eq!(state.phase, "Idle", "{:?}", state.raw);
+    case.assert_on(&a);
+}
+
+/// 11. On A, B in trial, rolled back without the restart: an update to B is
+///     refused without any change; the open session stays open until the
+///     restart.
+///
+/// §4 guard and §7 (a run that finds an open update starts no campaign; "after
+/// either one the unit is idle and accepts a new campaign", and on `/v1` the
+/// rollback leaves the node `RebootPending`, not idle, until the restart it
+/// owes, §10). The update goes to B, not A: the unit already shows A (§10), so
+/// A would be nothing to do (§3) and prove nothing about the guard.
+#[test]
+fn rollback_owed_restart_refuses_new_update() {
+    let Some(mut case) = Case::start("rollback_owed_restart_refuses_new_update") else {
+        return;
+    };
+    let (_, b) = rollback_owing_restart(&mut case);
+    let before = case.snapshot();
+
+    let refused = case.cli(&["unit", "update", &b.name]);
+
+    assert!(
+        !refused.ok(),
+        "a new update while a restart is owed: {refused}"
+    );
+    assert_eq!(refused.restarts(), 0, "{refused}");
+    assert_eq!(case.snapshot(), before, "the refused run changed the unit");
+}
+
+/// 12. On A, B in trial, rolled back without the restart, then the power is
+///     cut: the node booting again is the restart the rollback owed; the unit
+///     is idle on A.
+///
+/// §10 (the unit keeps running the trial content "until its next restart"),
+/// rule 4 (the label survives a power loss and a rollback and belongs to the
+/// content in effect), §7 (rollback returns every member to its previous
+/// content and label; idle after).
+#[test]
+fn rollback_owed_restart_survives_power_loss() {
+    let Some(mut case) = Case::start("rollback_owed_restart_survives_power_loss") else {
+        return;
+    };
+    let (a, _) = rollback_owing_restart(&mut case);
+
+    case.target.power_loss();
+
+    let state = case.unit.update_state();
+    assert_eq!(state.phase, "Idle", "{:?}", state.raw);
+    case.assert_on(&a);
+}
+
+/// 13. On A, B in trial, then committed: no restart, idle on B.
+///
+/// §7 (commit makes every member of the trial permanent; idle after), §5 (only
+/// an activation owes a restart; §10: of the verdicts only a rollback does).
+#[test]
+fn commit_after_trial() {
+    let Some(mut case) = Case::start("commit_after_trial") else {
+        return;
+    };
+    let a = case.release(Release::A);
+    case.install(&a);
+    let b = case.release(Release::B);
+    case.cli(&["unit", "update", &b.name, "--trial"])
+        .expect_ok();
+
+    let run = case.cli(&["unit", "commit"]).expect_ok();
+
+    assert_eq!(run.restarts(), 0, "{run}");
+    let state = case.unit.update_state();
+    assert_eq!(state.phase, "Idle", "{:?}", state.raw);
+    case.assert_on(&b);
+}

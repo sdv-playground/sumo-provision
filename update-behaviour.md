@@ -203,6 +203,7 @@ changes the unit.
 | Why does the node owe a restart? | The same state's restart reason, while the phase is `RebootPending`: `activation` or `rollback`. |
 | Did the node restart? | The node's boot id. |
 | Which unit is this? | The node document's `x-identification`: its roster id, verbatim. |
+| Is it provisioned? | The unit's own statement: the `hsm` member's `keys` item, `data.provisioned`. |
 | Which target does it update to? | The node's `x-ota-update-target`: device and architecture, verbatim. |
 
 A campaign is proven on a unit by these reads before, during and after it,

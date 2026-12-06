@@ -23,6 +23,10 @@ workspace, so `cargo test --workspace` at the root does not build or run it.
 | `trial_survives_power_loss` | rule 6, §6, §7 | on A, B `--trial`, power loss: still `Trial` for the same members, running B; `unit commit` → `Idle` on B |
 | `provision` | §5, §9 | fresh, not provisioned, `unit provision`: exit 0, provisioned, one restart, same identification |
 | `provision_refused_when_provisioned` | rule 1, §9 | provisioned, `unit provision`: exit non-zero, no restart, every read unchanged |
+| `rollback_without_restart` | §10, §7, §9 | on A, B `--trial`, `unit rollback --no-restart`: exit 0, no restart, `RebootPending` with reason `rollback` for `alpha`/`beta`, showing A; `unit restart` → one restart, `Idle` on A |
+| `rollback_owed_restart_refuses_new_update` | §4, §7, §10 | as above up to the rollback; update to B exits non-zero, no restart, every read unchanged |
+| `rollback_owed_restart_survives_power_loss` | §10, rule 4, §7 | as above up to the rollback, then power loss: the boot is the owed restart, `Idle` on A |
+| `commit_after_trial` | §7, §5 | on A, B `--trial`, `unit commit`: exit 0, no restart, `Idle` on B |
 
 A test whose expectation the real system does not meet keeps the expectation
 as the document states it and is marked `#[ignore = "deviation: …"]`. Run
