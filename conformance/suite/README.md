@@ -14,19 +14,19 @@ workspace, so `cargo test --workspace` at the root does not build or run it.
 
 | Test | Rule | Expected reads |
 |---|---|---|
-| `install` | §4, §5, rule 9, §7 | fresh → A: content and labels of A on all four members, one restart, phase `Idle` |
-| `nothing_to_do` | §3, rules 1 and 5 | on A, update to A: exit 0, no restart, every read unchanged |
-| `rename_only` | §3, §8, §5 | on B, update to B-renamed: new labels on `alpha`/`beta`, same digests, no restart, `Idle` |
-| `mixed` | §8, rules 7 and 9 | on A, update to MIXED: `alpha` content and label, `beta` label only, one restart, `Idle` |
-| `trial_left_open` | §6, §7 | on A, B `--trial`: phase `Trial` for `alpha`/`beta`, running B; a new update exits non-zero and changes no read |
-| `rollback` | §7, rule 4, §10 | on A, B `--trial`, `unit rollback`: content and labels of A, `Idle`, one restart for the rollback |
-| `trial_survives_power_loss` | rule 6, §6, §7 | on A, B `--trial`, power loss: still `Trial` for the same members, running B; `unit commit` → `Idle` on B |
+| `install` | §4, §5, rule 9, §7 | fresh → base: content and labels of base on all four members, one restart, phase `Idle` |
+| `nothing_to_do` | §3, rules 1 and 5 | on base, update to base: exit 0, no restart, every read unchanged |
+| `rename_only` | §3, §8, §5 | on next, update to next-renamed: new labels on `alpha`/`beta`, same digests, no restart, `Idle` |
+| `mixed` | §8, rules 7 and 9 | on base, update to mixed: `alpha` content and label, `beta` label only, one restart, `Idle` |
+| `trial_left_open` | §6, §7 | on base, next `--trial`: phase `Trial` for `alpha`/`beta`, running next; a new update exits non-zero and changes no read |
+| `rollback` | §7, rule 4, §10 | on base, next `--trial`, `unit rollback`: content and labels of base, `Idle`, one restart for the rollback |
+| `trial_survives_power_loss` | rule 6, §6, §7 | on base, next `--trial`, power loss: still `Trial` for the same members, running next; `unit commit` → `Idle` on next |
 | `provision` | §5, §9 | fresh, not provisioned, `unit provision`: exit 0, provisioned, one restart, same identification |
 | `provision_refused_when_provisioned` | rule 1, §9 | provisioned, `unit provision`: exit non-zero, no restart, every read unchanged |
-| `rollback_without_restart` | §10, §7, §9 | on A, B `--trial`, `unit rollback --no-restart`: exit 0, no restart, `RebootPending` with reason `rollback` for `alpha`/`beta`, showing A; `unit restart` → one restart, `Idle` on A |
-| `rollback_owed_restart_refuses_new_update` | §4, §7, §10 | as above up to the rollback; update to B exits non-zero, no restart, every read unchanged |
-| `rollback_owed_restart_survives_power_loss` | §10, rule 4, §7 | as above up to the rollback, then power loss: the boot is the owed restart, `Idle` on A |
-| `commit_after_trial` | §7, §5 | on A, B `--trial`, `unit commit`: exit 0, no restart, `Idle` on B |
+| `rollback_without_restart` | §10, §7, §9 | on base, next `--trial`, `unit rollback --no-restart`: exit 0, no restart, `RebootPending` with reason `rollback` for `alpha`/`beta`, showing base; `unit restart` → one restart, `Idle` on base |
+| `rollback_owed_restart_refuses_new_update` | §4, §7, §10 | as above up to the rollback; update to next exits non-zero, no restart, every read unchanged |
+| `rollback_owed_restart_survives_power_loss` | §10, rule 4, §7 | as above up to the rollback, then power loss: the boot is the owed restart, `Idle` on base |
+| `commit_after_trial` | §7, §5 | on base, next `--trial`, `unit commit`: exit 0, no restart, `Idle` on next |
 
 A test whose expectation the real system does not meet keeps the expectation
 as the document states it and is marked `#[ignore = "deviation: …"]`. Run
@@ -109,14 +109,14 @@ a failed run.
 | `SUITE_DATABASE_URL` | a Postgres server URL with create-database rights; the database in its path is only used to connect |
 | `SUITE_REQUIRE` | set: a missing target fails the test instead of skipping it |
 | `SUITE_UNIT_URL`, `SUITE_HUB_URL`, `SUITE_CA_URL` | a unit and towers already running (hardware target) |
-| `SUITE_RELEASE_A`, `SUITE_RELEASE_B`, `SUITE_RELEASE_B_RENAMED`, `SUITE_RELEASE_MIXED` | the hardware target's release names |
+| `SUITE_RELEASE_BASE`, `SUITE_RELEASE_NEXT`, `SUITE_RELEASE_NEXT_RENAMED`, `SUITE_RELEASE_MIXED` | the hardware target's release names |
 
 The hardware target is not available yet: with `SUITE_UNIT_URL` set the suite
 fails with a message saying so. A target serves two hooks (`target::Target`):
 `power_loss()` and `make_release()`. The reference target makes each release
 when a test needs it, with content and labels unique to the test: the hub
-keeps one label per component content, so publishing B-renamed relabels B, and
-MIXED relabels A's `beta`.
+keeps one label per component content, so publishing next-renamed relabels
+next, and mixed relabels base's `beta`.
 
 ## Provisioning
 

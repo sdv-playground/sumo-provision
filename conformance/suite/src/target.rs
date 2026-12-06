@@ -11,13 +11,13 @@ use crate::reference;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Release {
     /// Every updatable member under one label.
-    A,
-    /// A with new content and new labels for `alpha` and `beta`.
-    B,
-    /// B's content with new labels for `alpha` and `beta` only.
-    BRenamed,
-    /// Relative to A: new content and label for `alpha`, a new label only for
-    /// `beta`.
+    Base,
+    /// Base with new content and new labels for `alpha` and `beta`.
+    Next,
+    /// Next's content with new labels for `alpha` and `beta` only.
+    NextRenamed,
+    /// Relative to base: new content and label for `alpha`, a new label only
+    /// for `beta`.
     Mixed,
 }
 
@@ -45,8 +45,8 @@ pub trait Target {
     /// Make `release` available on the hub and say what it holds.
     ///
     /// Called when a test needs the release, not before: the hub keeps one
-    /// label per component content (re-posting it relabels), so B-renamed
-    /// relabels B and MIXED relabels A's `beta` the moment they are made.
+    /// label per component content (re-posting it relabels), so next-renamed
+    /// relabels next and mixed relabels base's `beta` the moment they are made.
     fn make_release(&mut self, release: Release) -> ReleaseSpec;
 }
 
