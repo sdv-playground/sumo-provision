@@ -1,0 +1,62 @@
+name: conformance
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+env:
+  # The machine manager tag whose `reference-node` the suite runs against.
+  REFERENCE_NODE_TAG: v0.1.54
+jobs:
+  # The conformance suite (conformance/suite) against the reference node. The
+  # two repositories are checked out side by side; SUITE_REQUIRE turns a
+  # missing target into a failure, so a skipped run cannot pass.
+  suite:
+    name: conformance suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      # As in docker-compose.yml.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sumo
+          POSTGRES_PASSWORD: dev-only-not-secret
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sumo"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: provision
+      - uses: actions/checkout@v4
+        with:
+          repository: sdv-playground/sumo-machine-manager
+          ref: ${{ env.REFERENCE_NODE_TAG }}
+          path: machine-manager
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
+          components: clippy, rustfmt
+      - working-directory: provision
+        run: cargo build -p cli -p identity-tower -p software-tower
+      - working-directory: machine-manager
+        run: cargo build -p reference-node
+      - working-directory: provision/conformance/suite
+        run: cargo fmt --check
+      - working-directory: provision/conformance/suite
+        run: cargo clippy --all-targets -- -D warnings
+      - working-directory: provision/conformance/suite
+        env:
+          SUITE_REQUIRE: "1"
+          SUITE_CLI: ${{ github.workspace }}/provision/target/debug/sumo-provision
+          SUITE_CA_BIN: ${{ github.workspace }}/provision/target/debug/sumo-ca
+          SUITE_HUB_BIN: ${{ github.workspace }}/provision/target/debug/sumo-hub
+          SUITE_REFERENCE_NODE: ${{ github.workspace }}/machine-manager/target/debug/reference-node
+          SUITE_DATABASE_URL: postgres://sumo:dev-only-not-secret@localhost:5432/postgres
+        run: cargo test -- --nocapture

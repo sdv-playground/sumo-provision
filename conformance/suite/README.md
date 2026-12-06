@@ -1,0 +1,126 @@
+# Conformance suite
+
+Proves the rules of [`update-behaviour.md`](../../update-behaviour.md) end to
+end against a unit. Each test gets its own fresh, provisioned unit, changes it
+only by running the `sumo-provision` binary, and judges it only by its own
+reads of the unit over SOVD `/v1` — the witnesses of §9 — never by the tool's
+output. Of the tool's run it uses only the exit code.
+
+Its own crate with its own workspace and lockfile: not a member of the root
+workspace, so `cargo test --workspace` at the root does not build or run it.
+
+## The tests
+
+| Test | Rule | Expected reads |
+|---|---|---|
+| `install` | §4, §5, rule 9, §7 | fresh → A: content and labels of A on all four members, one restart, phase `Idle` |
+| `nothing_to_do` | §3, rules 1 and 5 | on A, update to A: exit 0, no restart, every read unchanged |
+| `rename_only` | §3, §8, §5 | on B, update to B-renamed: new labels on `alpha`/`beta`, same digests, no restart, `Idle` |
+| `mixed` | §8, rules 7 and 9 | on A, update to MIXED: `alpha` content and label, `beta` label only, one restart, `Idle` |
+| `trial_left_open` | §6, §7 | on A, B `--trial`: phase `Trial` for `alpha`/`beta`, running B; a new update exits non-zero and changes no read |
+| `rollback` | §7, rule 4, §10 | on A, B `--trial`, `unit rollback`: content and labels of A, `Idle`, one restart for the rollback |
+| `trial_survives_power_loss` | rule 6, §6, §7 | on A, B `--trial`, power loss: still `Trial` for the same members, running B; `unit commit` → `Idle` on B |
+
+A test whose expectation the real system does not meet keeps the expectation
+as the document states it and is marked `#[ignore = "deviation: …"]`. Run
+those with `--include-ignored` to see the reads that show the deviation.
+
+The unit reads (all GETs, `<node>` discovered from `/v1/components`):
+
+| Witness | Read |
+|---|---|
+| content and label per member | `/v1/components/<node>/subcomponents/<member>/data/x-ota-installed-manifest`: `files[].{path,sha256}`, `identity.version` |
+| update state | `/v1/components/<node>/data/x-update-state`: `phase`, `components`, `reboot_reason` |
+| restarts | `/v1/components/<node>/status/x-boot-id`, polled every 25 ms while the tool runs; restarts = boot id changes |
+| identification | `/v1/components/<node>`: `x-identification` |
+| update target | `/v1/components/<node>/data/x-ota-update-target` |
+
+## Run it locally (reference target)
+
+With `SUITE_UNIT_URL` unset the suite starts everything itself: the two towers
+(once per run, shared by the tests), one reference node per test, each on a
+free port, with temporary directories and uniquely named databases that are
+removed again, also when a test fails.
+
+Build the tool, the towers and the reference node (the reference node is
+`conformance/reference-node` in the machine manager repository, tag `v0.1.54`):
+
+```sh
+# in this repository
+cargo build -p cli -p identity-tower -p software-tower
+# in the machine manager repository
+git checkout --detach v0.1.54
+cargo build -p reference-node
+```
+
+A Postgres server the suite may create databases on — the repository's compose
+file serves one:
+
+```sh
+docker compose up -d postgres
+```
+
+Run the suite:
+
+```sh
+cd conformance/suite
+export SUITE_CLI=$ROOT/target/debug/sumo-provision
+export SUITE_CA_BIN=$ROOT/target/debug/sumo-ca
+export SUITE_HUB_BIN=$ROOT/target/debug/sumo-hub
+export SUITE_REFERENCE_NODE=$MANAGER/target/debug/reference-node
+export SUITE_DATABASE_URL=postgres://sumo:dev-only-not-secret@localhost:5432/postgres
+cargo test -- --nocapture                    # deviations are skipped
+cargo test -- --nocapture --include-ignored  # deviations too
+```
+
+`$ROOT` is this repository, `$MANAGER` the machine manager checkout (adjust
+for `CARGO_TARGET_DIR`). Each test prints a summary line:
+`[suite] <test>: pass, restarts per tool run [..], <seconds>`.
+
+Without these variables every test is skipped with a message naming what is
+missing. With `SUITE_REQUIRE` set (any value) a missing variable fails the test
+instead.
+
+## In CI
+
+The workflow `.github/workflows/conformance.yml` runs the suite on every pull
+request and push to `main`: it builds the tool and the towers, the reference
+node from the machine manager repository at the tag in its
+`REFERENCE_NODE_TAG` (`v0.1.54`), starts Postgres as a service, and runs
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
+`cargo test -- --nocapture` here with `SUITE_REQUIRE=1`, so a skipped test is
+a failed run.
+
+## Parameters
+
+| Variable | Meaning |
+|---|---|
+| `SUITE_CLI` | the `sumo-provision` binary |
+| `SUITE_REFERENCE_NODE` | the `reference-node` binary |
+| `SUITE_CA_BIN`, `SUITE_HUB_BIN` | the `sumo-ca` and `sumo-hub` binaries |
+| `SUITE_DATABASE_URL` | a Postgres server URL with create-database rights; the database in its path is only used to connect |
+| `SUITE_REQUIRE` | set: a missing target fails the test instead of skipping it |
+| `SUITE_UNIT_URL`, `SUITE_HUB_URL`, `SUITE_CA_URL` | a unit and towers already running (hardware target) |
+| `SUITE_RELEASE_A`, `SUITE_RELEASE_B`, `SUITE_RELEASE_B_RENAMED`, `SUITE_RELEASE_MIXED` | the hardware target's release names |
+
+The hardware target is not available yet: with `SUITE_UNIT_URL` set the suite
+fails with a message saying so. A target serves two hooks (`target::Target`):
+`power_loss()` and `make_release()`. The reference target makes each release
+when a test needs it, with content and labels unique to the test: the hub
+keeps one label per component content, so publishing B-renamed relabels B, and
+MIXED relabels A's `beta`.
+
+## Provisioning
+
+A fresh reference node accepts no software until its key store holds the
+hub's software authority. `reference::provision` does it, in one place:
+
+1. the suite reads the node's `device-decrypt` CSR
+   (`POST …/subcomponents/hsm/operations/x-csr/executions`) — no verb captures it;
+2. `sumo-provision ca register <id>`;
+3. `sumo-provision ca enroll <id> --key-id device-decrypt --csr <file>`;
+4. `sumo-provision ca mint-keystore <id> --out <file>`;
+5. `sumo-provision --dialect v1 rig --url <unit> install-keystore --suit <file> --device-id <id>`,
+   which installs the key store and restarts the node.
+
+`<id>` is the node's `x-identification`.
