@@ -68,6 +68,16 @@ enum UnitCmd {
     },
     /// Wait until the unit answers.
     Wait,
+    /// Provision a factory-fresh unit so it accepts software from the towers;
+    /// refused on a unit that is already provisioned.
+    Provision {
+        #[command(flatten)]
+        hub: HubUrl,
+        #[command(flatten)]
+        ca: CaUrl,
+        #[command(flatten)]
+        token: TokenArgs,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -234,6 +244,19 @@ pub(crate) async fn run(
             let state = orchestrator::unit_wait(url, None, dialect, insecure, ca_cert_pem).await?;
             println!("phase: {}", state.phase);
         }
+        UnitCmd::Provision { hub, ca, token: t } => {
+            let p = orchestrator::unit_provision(
+                url,
+                &ca.ca_url,
+                &hub.hub_url,
+                token(&t)?,
+                dialect,
+                insecure,
+                ca_cert_pem,
+            )
+            .await?;
+            print_provision(&p);
+        }
     }
     Ok(())
 }
@@ -265,6 +288,16 @@ fn rollback_line(o: &orchestrator::RollbackOutcome) -> &'static str {
     } else {
         "rolled back; nothing owed"
     }
+}
+
+fn print_provision(p: &orchestrator::ProvisionOutcome) {
+    println!("identification: {}", p.identification);
+    println!("registered at the CA, device-decrypt enrolled, key store minted and installed");
+    println!(
+        "restarted: boot id {} -> {}",
+        p.boot_id_before, p.boot_id_after
+    );
+    println!("provisioned");
 }
 
 /// The restart reason, shown only while the node owes a restart.
@@ -430,6 +463,15 @@ mod tests {
             UnitCmd::Restart { .. }
         ));
         assert!(matches!(unit(&["unit", "wait"]).cmd, UnitCmd::Wait));
+        match unit(&["unit", "provision"]).cmd {
+            UnitCmd::Provision { hub, ca, token } => {
+                assert_eq!(hub.hub_url, "http://localhost:8081");
+                assert_eq!(ca.ca_url, "http://localhost:8080");
+                assert_eq!(token.token, None);
+                assert_eq!(token.minter_url, None);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -514,6 +556,28 @@ mod tests {
             UnitCmd::Commit { token } => assert_eq!(token.token.as_deref(), Some("jwt")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn provision_takes_its_connection_from_the_environment_and_nothing_else() {
+        let u = unit_env(
+            &[
+                ("SUMO_UNIT_URL", "http://u:4000"),
+                ("SUMO_CA_URL", "http://c"),
+                ("SUMO_HUB_URL", "http://h"),
+            ],
+            &["unit", "provision"],
+        );
+        assert_eq!(u.url, "http://u:4000");
+        match u.cmd {
+            UnitCmd::Provision { hub, ca, .. } => {
+                assert_eq!(hub.hub_url, "http://h");
+                assert_eq!(ca.ca_url, "http://c");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_env(&[], &["unit", "provision", "unit-7"]).is_err());
+        assert!(parse_env(&[], &["unit", "provision", "--device-id", "d"]).is_err());
     }
 
     #[test]
