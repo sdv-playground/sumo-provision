@@ -1,6 +1,6 @@
 //! The reference target: the suite starts the towers (shared by the tests of
-//! one run) and one reference node per test, provisions the node through the
-//! `sumo-provision` binary, and publishes the releases itself.
+//! one run) and one reference node per test, provisions the node with
+//! `sumo-provision unit provision`, and publishes the releases itself.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -9,8 +9,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, Executor};
 use tempfile::TempDir;
@@ -260,7 +258,7 @@ impl Towers {
     }
 }
 
-/// One fresh reference node, provisioned, on the shared towers.
+/// One fresh reference node on the shared towers.
 pub struct ReferenceTarget {
     node: Proc,
     node_cmd: Vec<String>,
@@ -276,8 +274,8 @@ pub struct ReferenceTarget {
 }
 
 impl ReferenceTarget {
-    /// Start a factory-fresh node for test `name` and provision it.
-    pub fn start(config: &Config, name: &str) -> Self {
+    /// Start a factory-fresh node for test `name`; provision it if `provisioned`.
+    pub fn start(config: &Config, name: &str, provisioned: bool) -> Self {
         let towers = Towers::shared(config);
         let tag = unique(name);
         let dir = temp_dir("suite-node-");
@@ -300,7 +298,9 @@ impl ReferenceTarget {
             ca_url: towers.ca_url.clone(),
             cli: config.cli.clone(),
         };
-        provision(&env, &unit, dir.path());
+        if provisioned {
+            provision(&env, &unit);
+        }
         let update_target = unit.update_target();
         Self {
             node,
@@ -397,75 +397,17 @@ fn spawn_node(bin: &Path, args: &[String], dir: &Path) -> Proc {
     )
 }
 
-/// Provision a fresh node: its key store receives the hub's software
-/// authority. Kept in one place; a single verb replaces it later.
-///
-/// The CSR is read from the node by the suite (`x-csr`): no verb captures it.
-/// Everything that changes the node goes through the tool.
-fn provision(env: &Env, unit: &Unit, dir: &Path) {
-    let id = unit.identification();
-    let csr = dir.join("device-decrypt.csr.der");
-    let ks = dir.join("keystore.suit");
-    std::fs::write(&csr, device_decrypt_csr(unit.url())).expect("write CSR");
-    let (csr, ks) = (csr.display().to_string(), ks.display().to_string());
-    for args in [
-        vec!["ca", "register", &id],
-        vec![
-            "ca",
-            "enroll",
-            &id,
-            "--key-id",
-            "device-decrypt",
-            "--csr",
-            &csr,
-        ],
-        vec!["ca", "mint-keystore", &id, "--out", &ks],
-    ] {
-        cli::run(env, unit, &args).expect_ok();
-    }
-    // The key store takes effect at the node restart the install owes (§5).
-    let install = cli::run(
-        env,
-        unit,
-        &[
-            "--dialect",
-            "v1",
-            "rig",
-            "--url",
-            &env.unit_url,
-            "install-keystore",
-            "--suit",
-            &ks,
-            "--device-id",
-            &id,
-        ],
-    )
-    .expect_ok();
+/// Provision a fresh node with `unit provision`: its key store receives the
+/// hub's software authority and takes effect at the one node restart the
+/// install owes (§5). Judged by the suite's own read: the unit states itself
+/// provisioned.
+fn provision(env: &Env, unit: &Unit) {
+    let run = cli::run(env, unit, &["unit", "provision"]).expect_ok();
+    assert_eq!(run.restarts(), 1, "provisioning\n{run}");
     assert!(
-        install.restarts() >= 1,
-        "provisioning: the key store install restarted nothing\n{install}"
+        unit.provisioned(),
+        "provisioning: not provisioned after\n{run}"
     );
-}
-
-/// The DER CSR of the node's `device-decrypt` key, from the `hsm` member's
-/// `x-csr` operation.
-fn device_decrypt_csr(unit_url: &str) -> Vec<u8> {
-    let url =
-        format!("{unit_url}/v1/components/node/subcomponents/hsm/operations/x-csr/executions");
-    let resp = reqwest::blocking::Client::new()
-        .post(&url)
-        .json(&json!({ "key_id": "device-decrypt" }))
-        .send()
-        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
-    let status = resp.status();
-    let body: Value = resp.json().unwrap_or_default();
-    assert!(status.is_success(), "POST {url}: {status} {body}");
-    let b64 = body["result"]["csr_der_base64"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no CSR in {body}"));
-    base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .expect("CSR base64")
 }
 
 fn temp_dir(prefix: &str) -> TempDir {

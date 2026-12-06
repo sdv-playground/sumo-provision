@@ -103,7 +103,6 @@ dependencies = [
 name = "conformance-suite"
 version = "0.0.0"
 dependencies = [
- "base64",
  "hex",
  "reqwest",
  "serde_json",

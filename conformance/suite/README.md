@@ -1,10 +1,11 @@
 # Conformance suite
 
 Proves the rules of [`update-behaviour.md`](../../update-behaviour.md) end to
-end against a unit. Each test gets its own fresh, provisioned unit, changes it
-only by running the `sumo-provision` binary, and judges it only by its own
-reads of the unit over SOVD `/v1` — the witnesses of §9 — never by the tool's
-output. Of the tool's run it uses only the exit code.
+end against a unit. Each test gets its own fresh unit, provisioned unless the
+test is about provisioning, changes it only by running the `sumo-provision`
+binary, and judges it only by its own reads of the unit over SOVD `/v1` — the
+witnesses of §9 — never by the tool's output. Of the tool's run it uses only
+the exit code. The suite sends the unit nothing but GETs.
 
 Its own crate with its own workspace and lockfile: not a member of the root
 workspace, so `cargo test --workspace` at the root does not build or run it.
@@ -20,6 +21,8 @@ workspace, so `cargo test --workspace` at the root does not build or run it.
 | `trial_left_open` | §6, §7 | on A, B `--trial`: phase `Trial` for `alpha`/`beta`, running B; a new update exits non-zero and changes no read |
 | `rollback` | §7, rule 4, §10 | on A, B `--trial`, `unit rollback`: content and labels of A, `Idle`, one restart for the rollback |
 | `trial_survives_power_loss` | rule 6, §6, §7 | on A, B `--trial`, power loss: still `Trial` for the same members, running B; `unit commit` → `Idle` on B |
+| `provision` | §5, §9 | fresh, not provisioned, `unit provision`: exit 0, provisioned, one restart, same identification |
+| `provision_refused_when_provisioned` | rule 1, §9 | provisioned, `unit provision`: exit non-zero, no restart, every read unchanged |
 
 A test whose expectation the real system does not meet keeps the expectation
 as the document states it and is marked `#[ignore = "deviation: …"]`. Run
@@ -33,6 +36,7 @@ The unit reads (all GETs, `<node>` discovered from `/v1/components`):
 | update state | `/v1/components/<node>/data/x-update-state`: `phase`, `components`, `reboot_reason` |
 | restarts | `/v1/components/<node>/status/x-boot-id`, polled every 25 ms while the tool runs; restarts = boot id changes |
 | identification | `/v1/components/<node>`: `x-identification` |
+| provisioned | `/v1/components/<node>/subcomponents/hsm/data/keys`: `provisioned` |
 | update target | `/v1/components/<node>/data/x-ota-update-target` |
 
 ## Run it locally (reference target)
@@ -113,14 +117,9 @@ MIXED relabels A's `beta`.
 ## Provisioning
 
 A fresh reference node accepts no software until its key store holds the
-hub's software authority. `reference::provision` does it, in one place:
-
-1. the suite reads the node's `device-decrypt` CSR
-   (`POST …/subcomponents/hsm/operations/x-csr/executions`) — no verb captures it;
-2. `sumo-provision ca register <id>`;
-3. `sumo-provision ca enroll <id> --key-id device-decrypt --csr <file>`;
-4. `sumo-provision ca mint-keystore <id> --out <file>`;
-5. `sumo-provision --dialect v1 rig --url <unit> install-keystore --suit <file> --device-id <id>`,
-   which installs the key store and restarts the node.
-
-`<id>` is the node's `x-identification`.
+hub's software authority. `reference::provision` runs
+`sumo-provision unit provision` (connection from `SUMO_UNIT_URL`,
+`SUMO_CA_URL`, `SUMO_HUB_URL`), which reads the node's certificate request,
+registers and enrolls it at the CA, mints the key store and installs it; the
+install restarts the node. The suite expects exit 0 and exactly one restart,
+then reads that the node states itself provisioned.

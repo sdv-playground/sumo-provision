@@ -33,6 +33,7 @@ pub struct UpdateState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub boot_id: String,
+    pub provisioned: bool,
     pub update_state: Value,
     /// Per member: its installed manifest, or `None` when it serves none.
     pub manifests: BTreeMap<String, Option<Value>>,
@@ -69,10 +70,6 @@ impl Unit {
             base,
             http,
         }
-    }
-
-    pub fn url(&self) -> &str {
-        &self.base
     }
 
     fn get_json(&self, path: &str) -> Value {
@@ -131,6 +128,15 @@ impl Unit {
             .as_str()
             .unwrap_or_else(|| panic!("no x-identification: {doc}"))
             .to_string()
+    }
+
+    /// Whether the unit states itself provisioned: the `hsm` member's `keys`
+    /// data item, `provisioned`.
+    pub fn provisioned(&self) -> bool {
+        let v = self.get_json("/subcomponents/hsm/data/keys")["data"].clone();
+        v["provisioned"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("keys without provisioned: {v}"))
     }
 
     /// The node's `x-ota-update-target`: (device, architecture), verbatim.
@@ -206,9 +212,11 @@ impl Unit {
         installed_of(&m)
     }
 
-    /// Every witness at once: boot id, update state, all installed manifests.
+    /// Every witness at once: boot id, provisioned statement, update state,
+    /// all installed manifests.
     pub fn snapshot(&self) -> Snapshot {
         let boot_id = self.boot_id();
+        let provisioned = self.provisioned();
         let update_state = self.update_state().raw;
         let manifests = self
             .members()
@@ -220,6 +228,7 @@ impl Unit {
             .collect();
         Snapshot {
             boot_id,
+            provisioned,
             update_state,
             manifests,
         }
