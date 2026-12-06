@@ -173,6 +173,11 @@ A run that finds a unit already in trial, or owing a restart, does not start a
 campaign. The trial has to be settled first, by commit or rollback, and an
 owed restart taken.
 
+A unit can end a trial itself: its boot stage rolls back content that does not
+start. The unit then states what it holds again, and is idle. A run that has
+installed a component and finds the unit no longer holding it does not install
+it again: it stops with a failure naming the component.
+
 ## 8. Rename
 
 A rename is the case "same content, new label". It exists so that a unit
