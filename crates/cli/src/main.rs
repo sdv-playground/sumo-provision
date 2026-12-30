@@ -798,6 +798,9 @@ async fn run_rig(
                     .ok_or_else(|| anyhow::anyhow!("channel '{name}' not found on {hub_url}"))?,
                 (None, None) => unreachable!("clap requires --release or --channel"),
             };
+            for component in desired.entities.keys() {
+                orchestrator::ensure_readable(&observed, component)?;
+            }
             if plan {
                 print_plan(&wire::flash_plan(&observed, &desired));
             } else {
@@ -1153,7 +1156,9 @@ fn print_tree(tree: &wire::Tree) {
             .map(|v| format!(" — {v}"))
             .unwrap_or_default();
         println!("{path}  [{}]{ver}", e.kind);
-        if e.parts.is_empty() {
+        if let Some(reason) = &e.unreadable {
+            println!("    (unreadable: {reason})");
+        } else if e.parts.is_empty() {
             println!("    (no signed manifest)");
         }
         for p in &e.parts {

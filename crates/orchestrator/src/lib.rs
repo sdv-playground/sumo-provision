@@ -69,6 +69,8 @@ pub enum Error {
         component: String,
         source: serde_json::Error,
     },
+    #[error("the target names component '{component}', which the rig cannot answer for: {reason}")]
+    ComponentUnreadable { component: String, reason: String },
     #[error("reading node update-state from the rig: {0}")]
     NodeState(String),
     #[error("SOVD node discovery on the rig: {0}")]
@@ -396,8 +398,11 @@ impl BaseResolver for ProbingBaseResolver {
 /// Read a rig's observed state over SOVD as a [`wire::Tree`]: each component is
 /// an entity, and the files in its signed installed manifest are its parts
 /// (`kind = "file"`, `id = path`, `content = sha256`). Components with no signed
-/// manifest come back as entities with no parts. Spoken in `dialect` (on `/v1`
-/// the node is discovered once, see [`connect_sovd`]).
+/// manifest come back as entities with no parts. A component the rig advertises
+/// but cannot answer for right now (HTTP 503 on any of its reads) comes back
+/// marked [`Entity::unreadable`] with the reason, so it does not hide the others;
+/// any other failure is the error. Spoken in `dialect` (on `/v1` the node is
+/// discovered once, see [`connect_sovd`]).
 pub async fn read_rig_state(
     sovd_url: &str,
     dialect: Dialect,
@@ -407,23 +412,54 @@ pub async fn read_rig_state(
     let (client, components) = connect_sovd(sovd_url, dialect, insecure, ca_cert_pem).await?;
     let mut tree = Tree::default();
     for c in components {
-        let mut entity = Entity {
-            kind: c.component_type.unwrap_or_default(),
-            ..Default::default()
+        let mut entity = match read_component(&client, sovd_url, &c.id).await {
+            Ok(entity) => entity,
+            Err(Error::Sovd(e @ SovdClientError::ServerError { status: 503, .. })) => Entity {
+                unreadable: Some(e.to_string()),
+                ..Default::default()
+            },
+            Err(e) => return Err(e),
         };
-        if let Some(m) = read_installed(&client, &c.id).await? {
-            let label = format!("{} {}", m.identity.name, m.identity.version);
-            entity.version = Some(label.trim().to_string());
-            if !m.identity.version.is_empty() {
-                entity.installed_label = Some(m.identity.version);
-            }
-            entity.parts = installed_files_to_parts(sovd_url, &c.id, m.files);
-        }
-        entity.update_mode = read_update_mode(&client, &c.id).await?;
-        entity.admin_disabled = read_admin_disabled(&client, &c.id).await?;
+        entity.kind = c.component_type.unwrap_or_default();
         tree.entities.insert(c.id, entity);
     }
     Ok(tree)
+}
+
+/// One component's reads for [`read_rig_state`]; `kind` is the listing's.
+async fn read_component(
+    client: &SovdClient,
+    sovd_url: &str,
+    component: &str,
+) -> Result<Entity, Error> {
+    let mut entity = Entity::default();
+    if let Some(m) = read_installed(client, component).await? {
+        let label = format!("{} {}", m.identity.name, m.identity.version);
+        entity.version = Some(label.trim().to_string());
+        if !m.identity.version.is_empty() {
+            entity.installed_label = Some(m.identity.version);
+        }
+        entity.parts = installed_files_to_parts(sovd_url, component, m.files);
+    }
+    entity.update_mode = read_update_mode(client, component).await?;
+    entity.admin_disabled = read_admin_disabled(client, component).await?;
+    Ok(entity)
+}
+
+/// The error for a component a plan needs but the rig could not answer for:
+/// unknown content must not read as "nothing installed".
+pub fn ensure_readable(observed: &Tree, component: &str) -> Result<(), Error> {
+    match observed
+        .entities
+        .get(component)
+        .and_then(|e| e.unreadable.as_ref())
+    {
+        Some(reason) => Err(Error::ComponentUnreadable {
+            component: component.to_string(),
+            reason: reason.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Read flattened `/status` `x-runtime.admin_state`. Components that omit
@@ -738,6 +774,7 @@ pub async fn apply_plan(
                 continue;
             }
         }
+        ensure_readable(&observed, path)?;
         let mut ship = Vec::new();
         let mut reuse = 0;
         for p in plan.parts.iter().filter(|p| p.entity == *path) {
@@ -1395,6 +1432,7 @@ async fn l1_jobs(
         if only.is_some_and(|allow| !allow.contains(&c.component.as_str())) {
             continue;
         }
+        ensure_readable(observed, &c.component)?;
         // CAPABILITY GATE: skip a component the device doesn't currently ADVERTISE
         // (`observed` = the device's live component list over SOVD). This is what
         // makes phased provisioning automatic: an unprovisioned device runs only
@@ -3149,6 +3187,29 @@ mod tests {
             "the signed L2 is still pushed"
         );
         assert_eq!(blobs.fetches(), 0, "copy-forward fetches no ciphertext");
+    }
+
+    /// A component the rig could not answer for is no "changed" component: nothing
+    /// is pushed to it. Outside the allowlist it does not matter.
+    #[tokio::test]
+    async fn l1_jobs_refuses_an_unreadable_component_unless_out_of_scope() {
+        let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+        let (ok, dk) = (ContentHash::of(b"k-ct"), ContentHash::of(b"k-pt"));
+        let l1 = l1_one_component(&key, "vm1", &[("kernel", ok, dk)]);
+        let mut observed = observed_of("vm1", &[]);
+        observed.entities.get_mut("vm1").unwrap().unreadable = Some("unavailable".into());
+        let blobs = FakeBlobs::new();
+
+        let jobs = l1_jobs(&blobs, fanout_l1(&l1).unwrap(), &observed, None).await;
+        assert!(matches!(
+            jobs.err(),
+            Some(Error::ComponentUnreadable { component, reason })
+                if component == "vm1" && reason == "unavailable"
+        ));
+        assert_eq!(blobs.fetches(), 0);
+
+        let jobs = l1_jobs(&blobs, fanout_l1(&l1).unwrap(), &observed, Some(&["vm2"])).await;
+        assert!(jobs.unwrap().is_empty());
     }
 
     /// Rename-only component (same digests, takes a rename, the unit shows another

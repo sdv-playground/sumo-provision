@@ -334,6 +334,10 @@ fn print_status(
         }
     );
     for (path, e) in &tree.entities {
+        if let Some(reason) = &e.unreadable {
+            println!("{path}  unreadable: {reason}");
+            continue;
+        }
         println!(
             "{path}  label {}  version {}",
             or_dash(e.installed_label.as_deref()),
@@ -356,6 +360,7 @@ fn status_json(
                 "id": path,
                 "installed_label": e.installed_label,
                 "version": e.version,
+                "unreadable": e.unreadable,
             })
         })
         .collect();

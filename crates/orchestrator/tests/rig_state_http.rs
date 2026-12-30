@@ -18,7 +18,7 @@ enum AdminObservation {
     Enabled,
     Missing,
     Malformed,
-    Failure,
+    Failure(StatusCode),
 }
 
 #[derive(Clone, Copy)]
@@ -77,9 +77,9 @@ async fn status(
             StatusCode::OK,
             Json(json!({"status": "ready", "x-runtime": {"admin_state": 42}})),
         ),
-        AdminObservation::Failure => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "observation unavailable"})),
+        AdminObservation::Failure(status) => (
+            status,
+            Json(json!({"error_code": "vendor-specific", "message": "observation unavailable"})),
         ),
     }
 }
@@ -153,17 +153,45 @@ async fn rig_state_preserves_installed_content_and_admin_state() {
 
 #[tokio::test]
 async fn malformed_or_failed_admin_observation_is_not_a_successful_read() {
-    for observation in [AdminObservation::Malformed, AdminObservation::Failure] {
+    for observation in [
+        AdminObservation::Malformed,
+        AdminObservation::Failure(StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
         let server = server(observation).await;
         let error = read_rig_state(&server.base_url(), Dialect::Legacy, false, None)
             .await
             .expect_err("invalid administrative observation must fail");
         let message = error.to_string();
         assert!(
-            message.contains("admin_state") || message.contains("503"),
+            message.contains("admin_state") || message.contains("500"),
             "unexpected error: {message}"
         );
     }
+}
+
+/// A 503 on one read marks that component unreadable — with none of what its other
+/// reads said — and leaves the rest of the state readable.
+#[tokio::test]
+async fn unavailable_component_is_unreadable_and_the_others_are_read() {
+    let server = server_with_fixture(Fixture {
+        admin: AdminObservation::Failure(StatusCode::SERVICE_UNAVAILABLE),
+        include_vm2: true,
+    })
+    .await;
+    let tree = read_rig_state(&server.base_url(), Dialect::Legacy, false, None)
+        .await
+        .expect("one unavailable component does not fail the read");
+    let vm1 = &tree.entities["vm1"];
+    let reason = vm1.unreadable.as_deref().expect("marked unreadable");
+    assert!(
+        reason.contains("503") && reason.contains("observation unavailable"),
+        "{reason}"
+    );
+    assert_eq!(vm1.kind, "vm");
+    assert!(vm1.parts.is_empty() && vm1.version.is_none() && vm1.admin_disabled.is_none());
+    let vm2 = &tree.entities["vm2"];
+    assert!(vm2.unreadable.is_none());
+    assert!(vm2.update_mode.is_some());
 }
 
 #[tokio::test]

@@ -80,6 +80,11 @@ Per component there are four outcomes:
 A component the unit does not advertise yet is deferred, not failed. A later
 run picks it up once the unit serves it.
 
+A component the unit advertises but cannot answer for right now (HTTP 503 on
+one of its reads) is unknown, not empty. It does not hide the other
+components, and it matters only when the target names it: then there is no
+campaign for it until the unit answers.
+
 A rename is an update of its own. It goes through the same steps as any other
 update, including trial and verdict.
 

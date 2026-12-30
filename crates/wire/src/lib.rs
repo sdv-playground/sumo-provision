@@ -284,6 +284,11 @@ pub struct Entity {
     /// component omitted `x-runtime.admin_state` and is unknown/non-disableable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_disabled: Option<bool>,
+    /// Why the unit could not answer for this component (HTTP 503), which it does
+    /// advertise. Set only on an observed entity; everything but `kind` is then
+    /// unknown, not empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
 }
 
 /// A vehicle's state as a flat tree keyed by entity path (`"vm1"`,
@@ -370,6 +375,7 @@ impl ConvergenceAssessment {
 /// Assess desired membership, content, and administrative state together.
 /// Components only on the device are explicitly ignored; an advertised component
 /// retaining installed content while disabled is converged once admin state agrees.
+/// A desired component the unit could not answer for is never converged.
 pub fn assess_tree(observed: &Tree, desired: &Tree) -> ConvergenceAssessment {
     let delta = diff(observed, desired);
     let mut actionable = BTreeSet::new();
@@ -394,8 +400,12 @@ pub fn assess_tree(observed: &Tree, desired: &Tree) -> ConvergenceAssessment {
         actionable.insert(id.clone());
     }
     for (id, want) in &desired.entities {
-        let admin = observed.entities.get(id).and_then(|e| e.admin_disabled);
-        if (want.disabled && admin == Some(false)) || (!want.disabled && admin == Some(true)) {
+        let seen = observed.entities.get(id);
+        let admin = seen.and_then(|e| e.admin_disabled);
+        if (want.disabled && admin == Some(false))
+            || (!want.disabled && admin == Some(true))
+            || seen.is_some_and(|e| e.unreadable.is_some())
+        {
             actionable.insert(id.clone());
         }
     }
@@ -661,6 +671,7 @@ mod model_tests {
             parts,
             disabled: false,
             admin_disabled: None,
+            unreadable: None,
         }
     }
     fn tree(entries: Vec<(&str, Entity)>) -> Tree {
@@ -839,6 +850,24 @@ mod model_tests {
         let a = assess_tree(&obs, &des);
         assert_eq!(a.outcome, AssessmentOutcome::Actionable);
         assert_eq!(a.components, vec!["vm1"]);
+    }
+
+    /// A disabled member the unit cannot answer for reads neither parts nor admin
+    /// state: that is unknown, not agreement. Outside the release it is ignored.
+    #[test]
+    fn unreadable_component_is_converged_only_outside_the_release() {
+        let mut unreadable = entity("vm", vec![]);
+        unreadable.unreadable = Some("unavailable".into());
+        let observed = tree(vec![("vm1", unreadable)]);
+
+        let mut disabled = entity("vm", vec![part("file", "kernel", b"k")]);
+        disabled.disabled = true;
+        let a = assess_tree(&observed, &tree(vec![("vm1", disabled)]));
+        assert_eq!(a.outcome, AssessmentOutcome::Actionable);
+        assert_eq!(a.components, vec!["vm1"]);
+
+        let a = assess_tree(&observed, &tree(vec![]));
+        assert_eq!(a.outcome, AssessmentOutcome::ConvergedIgnoringDeviceOnly);
     }
 
     #[test]

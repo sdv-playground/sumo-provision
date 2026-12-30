@@ -1063,6 +1063,7 @@ async fn resolve_members_to_tree(pool: &PgPool, vehicle_id: i64) -> sqlx::Result
             parts: Vec::new(),
             disabled,
             admin_disabled: None,
+            unreadable: None,
         };
         let parts =
             sqlx::query("SELECT part_id, part_kind, content_hash FROM component_release_parts WHERE release_id = $1")
@@ -1186,6 +1187,7 @@ mod tests {
             parts,
             disabled: false,
             admin_disabled: None,
+            unreadable: None,
         }
     }
 
