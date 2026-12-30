@@ -194,6 +194,59 @@ async fn unavailable_component_is_unreadable_and_the_others_are_read() {
     assert!(vm2.update_mode.is_some());
 }
 
+/// A component that reports its own content and could not be asked: the installed
+/// manifest is served (200) with `content: "unavailable"` and no `files`. That is
+/// not an empty bank; with `content: "component"` the `files` are its content.
+#[tokio::test]
+async fn manifest_of_unavailable_content_is_unreadable_not_empty() {
+    let manifest = |Path((component, param)): Path<(String, String)>| async move {
+        let value = match (component.as_str(), param.as_str()) {
+            ("sub1", "x-ota-installed-manifest") => json!({
+                "identity": {"name": "sub1", "version": "2.0"},
+                "files": [],
+                "content": "unavailable"
+            }),
+            ("sub2", "x-ota-installed-manifest") => json!({
+                "identity": {"name": "sub2", "version": "2.0"},
+                "files": [{"path": "app", "sha256": "a".repeat(64)}],
+                "content": "component",
+                "manifest": "signed"
+            }),
+            _ => return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))),
+        };
+        (StatusCode::OK, Json(json!({"did": null, "value": value})))
+    };
+    let router = Router::new()
+        .route(
+            "/vehicle/v1/components",
+            get(|| async {
+                Json(json!({"items": [
+                    {"id": "sub1", "name": "Sub 1", "type": "unit"},
+                    {"id": "sub2", "name": "Sub 2", "type": "unit"}
+                ]}))
+            }),
+        )
+        .route(
+            "/vehicle/v1/components/{component}/data/{param}",
+            get(manifest),
+        )
+        .route(
+            "/vehicle/v1/components/{component}/status",
+            get(|| async { Json(json!({"status": "ready"})) }),
+        );
+    let server = TestServer::start(router).await.expect("SOVD test server");
+    let tree = read_rig_state(&server.base_url(), Dialect::Legacy, false, None)
+        .await
+        .expect("read rig state");
+    let sub1 = &tree.entities["sub1"];
+    assert!(sub1.unreadable.is_some(), "{sub1:?}");
+    assert_eq!(sub1.kind, "unit");
+    assert!(sub1.parts.is_empty() && sub1.version.is_none());
+    let sub2 = &tree.entities["sub2"];
+    assert!(sub2.unreadable.is_none());
+    assert_eq!(sub2.parts.len(), 1);
+}
+
 #[tokio::test]
 async fn rig_state_probes_http_after_https_transport_failure() {
     let server = server(AdminObservation::Disabled).await;

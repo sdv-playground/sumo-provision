@@ -399,9 +399,10 @@ impl BaseResolver for ProbingBaseResolver {
 /// an entity, and the files in its signed installed manifest are its parts
 /// (`kind = "file"`, `id = path`, `content = sha256`). Components with no signed
 /// manifest come back as entities with no parts. A component the rig advertises
-/// but cannot answer for right now (HTTP 503 on any of its reads) comes back
-/// marked [`Entity::unreadable`] with the reason, so it does not hide the others;
-/// any other failure is the error. Spoken in `dialect` (on `/v1` the node is
+/// but cannot answer for right now (HTTP 503 on any of its reads, or an installed
+/// manifest with `content: "unavailable"`) comes back marked
+/// [`Entity::unreadable`] with the reason, so it does not hide the others; any
+/// other failure is the error. Spoken in `dialect` (on `/v1` the node is
 /// discovered once, see [`connect_sovd`]).
 pub async fn read_rig_state(
     sovd_url: &str,
@@ -434,6 +435,12 @@ async fn read_component(
 ) -> Result<Entity, Error> {
     let mut entity = Entity::default();
     if let Some(m) = read_installed(client, component).await? {
+        if m.content.as_deref() == Some("unavailable") {
+            entity.unreadable = Some(format!(
+                "{INSTALLED_MANIFEST}: the component could not be asked for its content"
+            ));
+            return Ok(entity);
+        }
         let label = format!("{} {}", m.identity.name, m.identity.version);
         entity.version = Some(label.trim().to_string());
         if !m.identity.version.is_empty() {
@@ -562,6 +569,11 @@ struct InstalledManifest {
     identity: Identity,
     #[serde(default)]
     files: Vec<InstalledFile>,
+    /// Only for a component that reports its own content: `component`, or
+    /// `unavailable` when it could not be asked — `files` is then empty because
+    /// the content is unknown, not because there is none.
+    #[serde(default)]
+    content: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

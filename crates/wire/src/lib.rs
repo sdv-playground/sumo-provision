@@ -284,7 +284,7 @@ pub struct Entity {
     /// component omitted `x-runtime.admin_state` and is unknown/non-disableable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_disabled: Option<bool>,
-    /// Why the unit could not answer for this component (HTTP 503), which it does
+    /// Why the unit could not answer for this component (e.g. HTTP 503), which it does
     /// advertise. Set only on an observed entity; everything but `kind` is then
     /// unknown, not empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
