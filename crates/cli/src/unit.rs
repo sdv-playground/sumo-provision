@@ -170,11 +170,12 @@ pub(crate) async fn run(
                      use `rig campaign --device-id ..`"
                 )
             })?;
+            let only_vec: Option<Vec<&str>> = only.as_deref().map(|o| vec![o]);
             let plan = orchestrator::apply_plan(
                 url,
                 &hub.hub_url,
                 &target,
-                None,
+                only_vec.as_deref(),
                 dialect,
                 insecure,
                 ca_cert_pem,
@@ -185,7 +186,6 @@ pub(crate) async fn run(
                 return Ok(());
             }
             print_apply(&plan);
-            let only_vec: Option<Vec<&str>> = only.as_deref().map(|o| vec![o]);
             let results = orchestrator::campaign_execute(
                 url,
                 &hub.hub_url,

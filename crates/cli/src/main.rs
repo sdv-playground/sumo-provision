@@ -889,11 +889,14 @@ async fn run_rig(
             only,
         } => {
             let target = sel.target();
+            // `--only` is a single bare component id on the CLI; the orchestrator
+            // takes an allowlist (`None` = whole L1), so wrap it as a 1-element slice.
+            let only_vec: Option<Vec<&str>> = only.as_deref().map(|o| vec![o]);
             let plan = orchestrator::apply_plan(
                 &args.url,
                 &hub_url,
                 &target,
-                None,
+                only_vec.as_deref(),
                 dialect,
                 insecure,
                 ca_cert_pem,
@@ -956,9 +959,6 @@ async fn run_rig(
             // and aborts. The grouping + health + commit loop is now the engine's,
             // shared with the onboard / campaign drivers (the rig's per-step token
             // re-mints across the reboots).
-            // `--only` is a single bare component id on the CLI; the orchestrator
-            // takes an allowlist (`None` = whole L1), so wrap it as a 1-element slice.
-            let only_vec: Option<Vec<&str>> = only.as_deref().map(|o| vec![o]);
             let results = orchestrator::campaign_execute(
                 &args.url,
                 &hub_url,

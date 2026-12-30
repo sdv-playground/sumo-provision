@@ -741,6 +741,27 @@ impl ChannelTarget {
     }
 }
 
+/// The desired tree Tower 2 resolves for `target`.
+async fn desired_tree(hub: &SoftwareClient, target: &ChannelTarget) -> Result<Tree, Error> {
+    match target.vehicle_release_id {
+        Some(id) => {
+            hub.vehicle_release_tree(id, target.tree_hash.as_deref())
+                .await?
+        }
+        None => {
+            hub.channel_target_tree(
+                &target.channel,
+                target.device.as_deref(),
+                target.architecture.as_deref(),
+            )
+            .await?
+        }
+    }
+    .ok_or_else(|| Error::ChannelNotFound {
+        channel: target.label(),
+    })
+}
+
 /// Plan how to bring the rig at `rig_url` to the desired state on `target`
 /// (resolved from Tower 2 at `hub_url`). Reads the rig over SOVD, resolves the
 /// target's desired tree, computes the per-component [`wire::flash_plan`], and
@@ -759,23 +780,7 @@ pub async fn apply_plan(
 ) -> Result<ApplyPlan, Error> {
     let observed = read_rig_state(rig_url, dialect, insecure, ca_cert_pem).await?;
     let hub = SoftwareClient::new(hub_url);
-    let desired = match target.vehicle_release_id {
-        Some(id) => {
-            hub.vehicle_release_tree(id, target.tree_hash.as_deref())
-                .await?
-        }
-        None => {
-            hub.channel_target_tree(
-                &target.channel,
-                target.device.as_deref(),
-                target.architecture.as_deref(),
-            )
-            .await?
-        }
-    }
-    .ok_or_else(|| Error::ChannelNotFound {
-        channel: target.label(),
-    })?;
+    let desired = desired_tree(&hub, target).await?;
     let plan = wire::flash_plan(&observed, &desired);
     let assessment = wire::assess_tree(&observed, &desired);
 
@@ -1507,7 +1512,44 @@ fn l1_selector(target: &ChannelTarget) -> Result<(&str, &str), Error> {
     }
 }
 
-/// The shared plan source for the push: read the rig, ask Tower 2 for the signed
+/// How long a component the push needs may stay unreadable before it fails.
+const UNREADABLE_WAIT: Duration = Duration::from_secs(120);
+
+/// `observed`, or while it has one of `needed` marked unreadable, what `read` gives
+/// 2 s later, for up to `wait`; then [`Error::ComponentUnreadable`].
+async fn wait_readable<F>(
+    mut observed: Tree,
+    needed: &[&str],
+    read: impl Fn() -> F,
+    wait: Duration,
+) -> Result<Tree, Error>
+where
+    F: std::future::Future<Output = Result<Tree, Error>>,
+{
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut waiting = false;
+    loop {
+        let unreadable = needed
+            .iter()
+            .find_map(|component| ensure_readable(&observed, component).err());
+        let Some(error) = unreadable else {
+            return Ok(observed);
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        if !waiting {
+            waiting = true;
+            tracing::warn!(limit_secs = wait.as_secs(), %error, "waiting for the component to answer");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        observed = read().await?;
+    }
+}
+
+/// The shared plan source for the push: read the rig (waiting up to
+/// [`UNREADABLE_WAIT`] for a component of the push it cannot answer for: the push
+/// could not reach it either), ask Tower 2 for the signed
 /// L1 for this device (relaying the Tower-1 `device_pubkey` and the vehicle's
 /// current state), and fan it out into engine [`FlashJob`]s + the sw-authority
 /// trust anchor. Also returns the observed tree — the campaign partitions its jobs
@@ -1524,7 +1566,19 @@ async fn l1_flash_plan(
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<(Vec<FlashJob>, Vec<u8>, Tree), Error> {
-    let observed = read_rig_state(rig_url, dialect, insecure, ca_cert_pem).await?;
+    let read = || read_rig_state(rig_url, dialect, insecure, ca_cert_pem);
+    let hub = SoftwareClient::new(hub_url);
+    let mut observed = read().await?;
+    if observed.entities.values().any(|e| e.unreadable.is_some()) {
+        let desired = desired_tree(&hub, target).await?;
+        let needed: Vec<&str> = desired
+            .entities
+            .keys()
+            .map(String::as_str)
+            .filter(|id| only.is_none_or(|allow| allow.contains(id)))
+            .collect();
+        observed = wait_readable(observed, &needed, read, UNREADABLE_WAIT).await?;
+    }
     // The vehicle's self-report flows up as the source of truth (the tower records
     // it; reconciliation stays on the vehicle).
     let current_state =
@@ -1532,7 +1586,6 @@ async fn l1_flash_plan(
     // The relayed Tower-1 identity — the orchestrator hands identity, never a secret.
     let pubkey = device_pubkey(ca_url, device_id).await?;
     let (device, architecture) = l1_selector(target)?;
-    let hub = SoftwareClient::new(hub_url);
     // The signed L1 IS the plan: Tower 2 does the diff + per-device assembly and
     // signs the result; the orchestrator relays it, never rebuilds it.
     let l1 = match target.vehicle_release_id {
@@ -3222,6 +3275,114 @@ mod tests {
 
         let jobs = l1_jobs(&blobs, fanout_l1(&l1).unwrap(), &observed, Some(&["vm2"])).await;
         assert!(jobs.unwrap().is_empty());
+    }
+
+    /// A needed component is read again until it answers, for a bounded time; one
+    /// that is not needed is not waited for.
+    #[tokio::test]
+    async fn wait_readable_reads_a_needed_component_again_until_the_limit() {
+        let mut silent = observed_of("vm1", &[]);
+        silent.entities.get_mut("vm1").unwrap().unreadable = Some("unavailable".into());
+        let reads = AtomicUsize::new(0);
+        let read = || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            async { Ok(silent.clone()) }
+        };
+
+        let wait = Duration::from_secs(1);
+        let tree = wait_readable(silent.clone(), &["vm1"], read, wait).await;
+        assert!(matches!(
+            tree,
+            Err(Error::ComponentUnreadable { component, .. }) if component == "vm1"
+        ));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        let tree = wait_readable(silent.clone(), &["vm2"], read, wait).await;
+        assert_eq!(tree.unwrap(), silent);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// The push's own read of the rig meets a component that answers 503 once: the
+    /// plan is built from the next read.
+    #[cfg(feature = "dialect-legacy")]
+    #[tokio::test]
+    async fn flash_plan_waits_for_a_component_that_does_not_answer_yet() {
+        use axum::{extract::Path, http::StatusCode, routing::get, routing::post, Json, Router};
+        use serde_json::json;
+        use sovd_client::testing::TestServer;
+
+        let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+        let (ok, dk) = (ContentHash::of(b"k-ct"), ContentHash::of(b"k-pt"));
+        let l1 = l1_one_component(&key, "vm1", &[("kernel", ok, dk)]);
+        let desired = observed_of("vm1", &[("kernel", dk)]);
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let manifest_reads = reads.clone();
+        let data = move |Path((_, param)): Path<(String, String)>| async move {
+            if param != "x-ota-installed-manifest" {
+                return (StatusCode::NOT_FOUND, Json(json!({})));
+            }
+            if manifest_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error_code": "vendor-specific", "message": "starting"})),
+                );
+            }
+            let files = json!([{"path": "kernel", "sha256": dk.to_prefixed()}]);
+            (
+                StatusCode::OK,
+                Json(json!({"did": null, "value": {"files": files}})),
+            )
+        };
+        let rig = Router::new()
+            .route(
+                "/vehicle/v1/components",
+                get(|| async {
+                    Json(json!({"items": [{"id": "vm1", "name": "VM 1", "type": "vm"}]}))
+                }),
+            )
+            .route("/vehicle/v1/components/{component}/data/{param}", get(data))
+            .route(
+                "/vehicle/v1/components/{component}/status",
+                get(|| async { Json(json!({"status": "ready"})) }),
+            );
+        let towers = Router::new()
+            .route(
+                "/devices/unit-7",
+                get(|| async {
+                    Json(json!({"id": "unit-7", "status": "enrolled", "pubkey": "00"}))
+                }),
+            )
+            .route(
+                "/channel-targets/tree",
+                get(move || async move { Json(desired) }),
+            )
+            .route("/channel-targets/l1", post(move || async move { l1 }))
+            .route("/admin/signer/pubkey", get(|| async { "anchor" }));
+        let rig = TestServer::start(rig).await.unwrap();
+        let towers = TestServer::start(towers).await.unwrap();
+
+        let (plan, _) = build_flash_plan(
+            &rig.base_url(),
+            &towers.base_url(),
+            &towers.base_url(),
+            &ChannelTarget {
+                device: Some("rig".into()),
+                architecture: Some("arm64".into()),
+                ..ChannelTarget::channel("stable")
+            },
+            "unit-7",
+            Some(&["vm1"]),
+            Dialect::Legacy,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(plan.jobs.len(), 1);
+        assert!(plan.jobs[0].payloads.is_empty(), "content already there");
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 
     /// Rename-only component (same digests, takes a rename, the unit shows another

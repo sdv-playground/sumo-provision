@@ -41,3 +41,5 @@ dialect-v1 = ["orchestrator/dialect-v1"]
 [dev-dependencies]
 # The bootstrap.yaml fragments we emit must parse as the daemon would read them.
 serde_yaml = "0.9"
+# The unit and the hub the verbs are run against (tests/only_scope_http.rs).
+axum = { workspace = true }

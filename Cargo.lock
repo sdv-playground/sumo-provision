@@ -396,6 +396,7 @@ name = "cli"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axum",
  "ciborium",
  "clap",
  "client",
